@@ -1,6 +1,5 @@
 """CPU checks of the visual hull on a synthetic bust seen by two takes."""
 
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,11 +10,8 @@ from gaussian_capture.carve import (
     SUBJECT,
     below_cut,
     carve,
-    matte_coverage,
     seed,
 )
-from gaussian_capture import raster
-from gaussian_capture import freespace
 
 SIZE, FOCAL, FAR = 160, 640.0, 900.0
 HEAD, NECK = 60.0, 28.0

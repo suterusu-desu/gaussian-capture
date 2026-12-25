@@ -29,7 +29,7 @@ from gaussian_capture import (
     write_splat_glb,
 )
 from gaussian_capture.cli import main as cli_main
-from gaussian_capture.directional import axis_energy, choose_axes, edge_tensor
+from gaussian_capture.directional import edge_tensor
 from gaussian_capture.normal_axis import principal_axis
 from gaussian_capture.relight.light import Lamp, Rays, Studio
 from gaussian_capture.relight.shading import shade
