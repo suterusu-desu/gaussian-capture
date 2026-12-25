@@ -1,75 +1,65 @@
-"""gaussian-capture: subject-agnostic calibrated multiview 3DGS capture and reconstruction."""
+"""gaussian-capture: subject-agnostic calibrated multiview 3DGS capture and reconstruction.
 
-from .backing import PhotographicBacking, plate_color
-from .bundle import BUNDLE_SCHEMA, SplatBundle, is_bundle, read_bundle, validate_bundle, write_bundle
-from .error_volume import ErrorGuide, ErrorVolume, relocate_splats, subject_mask
-from .export import (
-    C0,
-    FLIP,
-    MIRROR,
-    SPLATS,
-    cloud_to_gltf_attributes,
-    covariance,
-    flip_rotation,
-    frames,
-    mesh_frames,
-    read_ply,
-    read_splat_glb,
-    triangle_frames,
-    write_ply,
-    write_splat_glb,
-)
-from .freespace import snap_to_triangles, train_freespace_3dgs, upgrade_freespace_sh3, usable_points
-from .geometry import (
-    det_3x3_closed,
-    inv_3x3_closed,
-    polar_decompose_3x3,
-    quat_to_rotmat,
-    rodrigues,
-    rotmat_to_quat,
-    so3_log,
-)
-from .raster import T, ensure_gsplat, project
+Uses PEP 562 lazy imports so lightweight consumers (e.g. Blender or mesh fitters
+reading a `splat-bundle` or exporting PLY/GLB) do not require PyTorch at import time.
+"""
 
-__all__ = [
-    "BUNDLE_SCHEMA",
-    "C0",
-    "ErrorGuide",
-    "ErrorVolume",
-    "FLIP",
-    "MIRROR",
-    "PhotographicBacking",
-    "SPLATS",
-    "SplatBundle",
-    "T",
-    "cloud_to_gltf_attributes",
-    "covariance",
-    "det_3x3_closed",
-    "ensure_gsplat",
-    "flip_rotation",
-    "frames",
-    "inv_3x3_closed",
-    "is_bundle",
-    "mesh_frames",
-    "plate_color",
-    "polar_decompose_3x3",
-    "project",
-    "quat_to_rotmat",
-    "read_bundle",
-    "read_ply",
-    "read_splat_glb",
-    "relocate_splats",
-    "rodrigues",
-    "rotmat_to_quat",
-    "snap_to_triangles",
-    "so3_log",
-    "subject_mask",
-    "train_freespace_3dgs",
-    "triangle_frames",
-    "upgrade_freespace_sh3",
-    "usable_points",
-    "validate_bundle",
-    "write_bundle",
-    "write_ply",
-    "write_splat_glb",
-]
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, str] = {
+    "BUNDLE_SCHEMA": ".bundle",
+    "SplatBundle": ".bundle",
+    "is_bundle": ".bundle",
+    "read_bundle": ".bundle",
+    "validate_bundle": ".bundle",
+    "write_bundle": ".bundle",
+    "C0": ".export",
+    "FLIP": ".export",
+    "MIRROR": ".export",
+    "SPLATS": ".export",
+    "cloud_to_gltf_attributes": ".export",
+    "covariance": ".export",
+    "flip_rotation": ".export",
+    "frames": ".export",
+    "mesh_frames": ".export",
+    "read_ply": ".export",
+    "read_splat_glb": ".export",
+    "triangle_frames": ".export",
+    "write_ply": ".export",
+    "write_splat_glb": ".export",
+    "PhotographicBacking": ".backing",
+    "plate_color": ".backing",
+    "ErrorGuide": ".error_volume",
+    "ErrorVolume": ".error_volume",
+    "relocate_splats": ".error_volume",
+    "subject_mask": ".error_volume",
+    "snap_to_triangles": ".freespace",
+    "train_freespace_3dgs": ".freespace",
+    "upgrade_freespace_sh3": ".freespace",
+    "usable_points": ".freespace",
+    "det_3x3_closed": ".geometry",
+    "inv_3x3_closed": ".geometry",
+    "polar_decompose_3x3": ".geometry",
+    "quat_to_rotmat": ".geometry",
+    "rodrigues": ".geometry",
+    "rotmat_to_quat": ".geometry",
+    "so3_log": ".geometry",
+    "T": ".raster",
+    "ensure_gsplat": ".raster",
+    "project": ".raster",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    mod_name = _EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
