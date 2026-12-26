@@ -70,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pol.add_argument(
         "--strength", type=float, default=1.0, help="Photo and transmission weight"
     )
+    p_pol.add_argument(
+        "--transmission",
+        action="store_true",
+        help="Constrain repeated optical-depth errors with paired photographs",
+    )
     p_pol.add_argument("--epochs", type=int, default=12)
     p_pol.add_argument(
         "--extra",
@@ -220,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             background=args.bg_rgb,
             photos=args.photos,
             strength=args.strength,
+            transmission=args.transmission,
             epochs=args.epochs,
             extra=args.extra,
             error_budget=args.error_budget,

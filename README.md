@@ -105,6 +105,13 @@ unsupported material against exterior rays and measures transmission on
 both plates. A misregistered matte can damage detail, so inspect motion
 against both backings before choosing a stage.
 
+If dense stacks remain opaque at shallow angles, repeat the paired pass
+on its output with `--transmission`. This compares the ray's optical
+depth against a local upper bound, then corrects the affected primitives
+together before refitting. It needs multiple independent views where a
+feature is in silhouette. Check the underside and fine foreground strands
+for lost coverage. Use only paired plates with matching geometry.
+
 `observe` uses compositing weights to estimate colour, variance, visible
 mass, view count and optional unoriented tangents for each primitive. Low
 confidence can indicate weak texture or insufficient angular coverage.

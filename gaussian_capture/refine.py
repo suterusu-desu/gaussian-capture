@@ -25,6 +25,7 @@ from .freespace import _draw_freespace
 from .geometry import quat_to_rotmat
 from .losses import at_rate, hold_views, make_optimizer, sobel_edge_loss, ssim_map
 from .sampling import angular_weights, draw_epoch
+from .transmission import constrain
 from .visibility import fingerprint, observation_ids
 
 
@@ -163,7 +164,7 @@ def limit_scale(log_scale, pixel, risk):
     return goal.scatter(1, order, goal)
 
 
-def _paired_error(pair, j, target, bg, image, alpha):
+def _paired_error(pair, j, target, bg, image, alpha, transmission=False):
     coverage, trust = pair.matte(j, target, bg)
     photo = pair.frames[pair.indices[j]].float() / 255.0
     plate = local_plate(target, photo, pair.colors[pair.indices[j]], bg)
@@ -172,6 +173,22 @@ def _paired_error(pair, j, target, bg, image, alpha):
     trust = trust * (0.04 + 0.96 * (edge * 9).clamp(0.0, 1.0))
     coverage_loss = (((alpha - coverage).square() + 0.0001).sqrt() * trust).mean()
     photo_loss = ((residual.square() + 0.00006).sqrt() * trust).mean()
+    if transmission:
+        # Lift the weak derivative of opacity through saturated stacks.
+        tau = -torch.log((1 - alpha).clamp_min(2.0e-5))
+        bound = -torch.log((1 - coverage).clamp_min(1.0e-3))
+        barrier = (tau - bound - 0.48).clamp_min(0.0) * trust * (coverage < 0.6)
+        edge_alpha = sobel_edge_loss(
+            alpha.expand(-1, -1, 3), coverage.expand(-1, -1, 3)
+        )
+        return (
+            0.38 * coverage_loss
+            + photo_loss
+            + 4 * (residual.square() * trust).mean()
+            + 0.23 * sobel_edge_loss(photo + residual, photo)
+            + 0.058 * barrier.mean()
+            + 0.085 * edge_alpha
+        )
     return (
         0.86 * coverage_loss
         + 1.1 * photo_loss
@@ -246,6 +263,7 @@ def refine_cloud(
     crossing=0.0,
     view_ratio=1.0,
     strength=1.0,
+    transmission=False,
     seed=101,
     device="cuda",
 ):
@@ -271,6 +289,8 @@ def refine_cloud(
         or strength < 0
     ):
         raise ValueError("Invalid refinement settings")
+    if transmission and photos is None:
+        raise ValueError("Transmission requires aligned photographs")
     if error_budget and (photos is not None or epochs < 3):
         raise ValueError(
             "Redistribution needs at least three epochs without paired plates"
@@ -314,13 +334,23 @@ def refine_cloud(
     pair = None
     if photos is not None:
         pair = PhotographicBacking(photos, targets.shape, ids, device)
-        empty, point = exterior_votes(
-            x, pair, cameras, k, target, bg, meta.get("closed_subject", False)
-        )
-        gate, risk = footprint_support(scale, pixel, empty, point)
-        limit = 1.23 * pixel + span.clamp(0.3 * pixel, 2.6 * pixel) * 0.6
+        closed = meta.get("closed_subject", False)
+        if transmission:
+            opacity, ceiling_o, supported = constrain(
+                initial, pair, cameras, k, target, bg, closed, _draw_freespace
+            )
+            o.copy_(_logit(opacity))
+            gate = supported.to(o)
+            max_log = _logit(ceiling_o)
+            limit = 0.95 * pixel + 0.64 * span.clamp(0.35 * pixel, 3 * pixel)
+        else:
+            empty, point = exterior_votes(x, pair, cameras, k, target, bg, closed)
+            gate, risk = footprint_support(scale, pixel, empty, point)
+            limit = 1.23 * pixel + span.clamp(0.3 * pixel, 2.6 * pixel) * 0.6
         probs = 0.73 * coverage + 0.27 / len(ids)
         rates = [0.018 * pixel, 0.001, 0.007, 0.046, 0.022, 0.001]
+        if transmission:
+            rates = [0.016 * pixel, 0.0033, 0.007, 0.058, 0.023, 0.0011]
     else:
         gate = torch.ones_like(o)
         limit = (0.4 * pixel + 1.3 * span).clamp(0.4 * pixel, 2.3 * pixel)
@@ -379,8 +409,9 @@ def refine_cloud(
                 + 0.24 * sobel_edge_loss(image, goal)
             )
             if pair:
-                loss = loss + strength * (0.16 + 0.84 * tail) * _paired_error(
-                    pair, j, goal, bg, image, result[1]
+                weight = 0.58 + 0.42 * tail if transmission else 0.16 + 0.84 * tail
+                loss = loss + strength * weight * _paired_error(
+                    pair, j, goal, bg, image, result[1], transmission
                 )
             loss.backward()
             if allocator:
@@ -399,7 +430,10 @@ def refine_cloud(
                         :, None
                     ]
                 )
-                if pair:
+                if transmission:
+                    o.copy_(torch.minimum(o, max_log))
+                    s.copy_(first + (s - first).clamp(-0.47, 0.35))
+                elif pair:
                     s.copy_(limit_scale(s, pixel, risk).clamp_max(np.log(5.75 * pixel)))
                 else:
                     ceiling = np.log(5.75 * pixel)
