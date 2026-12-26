@@ -194,3 +194,32 @@ def test_seeds_cover_bare_skin_but_not_the_cut(bust, hull):
     skin = np.linalg.norm(new, axis=1) < HEAD + 5
     assert red[skin & (new[:, 1] < -48)].all()
     assert not red[skin & (new[:, 1] > -32)].any()
+
+
+def test_carve_closed_subject_without_neck_cut(bust):
+    hull_closed = _carve(bust, cut=False)
+    assert not (hull_closed.state == BELOW_CUT).any()
+    assert (hull_closed.state == SUBJECT).sum() > 0
+
+
+def test_usable_points_configurable_radius():
+    from gaussian_capture.freespace import usable_points
+
+    pts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [500.0, 0.0, 0.0],
+            [502.0, 0.0, 0.0],
+            [500.0, 2.0, 0.0],
+            [502.0, 2.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    _, bust_keep = usable_points(pts)
+    assert bust_keep[:4].all() and not bust_keep[4:].any()
+    _, body_keep = usable_points(pts, max_radius=None)
+    assert body_keep.all()
+

@@ -39,10 +39,22 @@ def _mesh_frames(tri: np.ndarray) -> np.ndarray:
     return np.stack([e1, e2, n], axis=-1).astype(np.float32)
 
 
-def usable_points(points_mm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Spacing of the points, and which of them are neither loose nor far from the head."""
+def usable_points(
+    points_mm: np.ndarray,
+    *,
+    max_spacing: float = 9.0,
+    max_radius: float | None = 225.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Spacing of the points, and which of them are dense and within the capture bound.
+
+    `max_radius=225.0` matches bust-scale captures in millimetres; pass `None` or a
+    larger radius for full bodies or larger subjects.
+    """
     spacing = cKDTree(points_mm).query(points_mm, 4)[0][:, 1:].mean(1)
-    return spacing, (spacing < 9.0) & (np.linalg.norm(points_mm, axis=1) < 225.0)
+    keep = spacing < max_spacing
+    if max_radius is not None:
+        keep &= np.linalg.norm(points_mm, axis=1) < max_radius
+    return spacing, keep
 
 
 def _draw_freespace(
@@ -89,6 +101,8 @@ def train_freespace_3dgs(
     refine: tuple[int, int, int] = (300, 1800, 400),
     room: int | None = None,
     outside: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    max_spacing: float = 9.0,
+    max_radius: float | None = 225.0,
 ) -> dict[str, np.ndarray]:
     """Optimize a free-space multiview 3DGS field directly in capture-space millimeters.
 
@@ -107,7 +121,9 @@ def train_freespace_3dgs(
     src = torch.as_tensor(images_u8, dtype=torch.uint8, device=dev)
     bg = torch.full((3,), bg_value, dtype=torch.float32, device=dev)
 
-    rad, keep = usable_points(points_mm)
+    rad, keep = usable_points(
+        points_mm, max_spacing=max_spacing, max_radius=max_radius
+    )
     if room is not None and keep.sum() > room:
         keep[np.argsort(np.where(keep, -rad, np.inf), kind="stable")[room:]] = False
 

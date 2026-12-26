@@ -1,35 +1,32 @@
 # Build gsplat on Windows with MSVC
 
-This is the native extension step for the [Windows reconstruction walkthrough](../README.md#2-set-up-the-two-python-environments). Use it if you need to build `gsplat_cuda.pyd` for the reference stack. If the README's CUDA check already renders and differentiates correctly, skip this build.
+Use this guide if `gsplat` fails to build its native `gsplat_cuda.pyd` extension on Windows with Visual Studio 2022 and CUDA 13.x.
 
 ## Tested configuration
 
-- Windows x64, RTX 5080, CUDA Toolkit 13.3 and a compatible NVIDIA driver
-- Visual Studio 2022 Build Tools with Desktop development with C++, MSVC 14.44 and Windows SDK 10.0.26100.0
-- The README's Python 3.12 render environment with `torch==2.10.0+cu130`, `gsplat==1.5.3` and Ninja
+- Windows x64, NVIDIA RTX 5080, CUDA Toolkit 13.3
+- Visual Studio 2022 Build Tools with Desktop development with C++, MSVC 14.44, Windows SDK 10.0.26100.0
+- Python 3.12 with `torch==2.10.0+cu130`, `gsplat==1.5.3`, and `ninja`
 
-The [gsplat package](https://github.com/nerfstudio-project/gsplat/tree/v1.5.3) can build on first use. On this stack, the stock build encountered compiler flags intended for GCC, a Windows macro collision in a Torch header and two declarations with different MSVC linker names. The recipe below compiles a private copy of the CUDA sources and a header override. It leaves both installed packages unchanged. The temporary files contain third-party code and belong outside Git.
+On this stack, the stock `gsplat` build hits GCC-only flags, a Windows `small` macro collision in a PyTorch header, and two const-qualifier declaration mismatches in `Rasterization.h`. The script below builds a private copy of `gsplat_cuda.pyd` without modifying installed packages. Keep build directories outside Git.
 
 ## 1. Check the build shell
 
-Run these commands in **Developer PowerShell for VS 2022** targeting x64. Restore the README's `$work` and `$py` variables if you opened a new shell. Use a short working path without spaces. The CUDA path and temporary folders need either space-free names or working Windows short names. Check `$env:CUDA_PATH` if you have multiple toolkits installed.
+Open **Developer PowerShell for VS 2022** targeting x64, point `$py` at your virtual environment's `python.exe`, and verify `cl`, `nvcc`, `ninja`, and CUDA:
 
 ```powershell
-$env:Path = "$work\render\Scripts;$env:Path"
+$py = ".\.venv\Scripts\python.exe"
+$env:Path = (Split-Path $py) + ";$env:Path"
 Get-Command cl, nvcc, ninja
 & $py -c "import torch; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())"
 ```
 
-All three tools should resolve. The RTX 5080 reports `(12, 0)`. The next block gets the target from the active GPU. Build on the machine that will run the model.
-
-## 2. Compile in a fresh directory
-
-The build uses four compiler jobs. Reduce `MAX_JOBS` below if memory is tight. Choose a new directory name for each attempt so you retain the previous build and diagnostics.
+## 2. Compile in a fresh space-free directory
 
 ```powershell
-$native = "$work\native"
+$native = "C:\temp\gsplat-native"
 $env:TORCH_CUDA_ARCH_LIST = & $py -c "import torch; print('%d.%d' % torch.cuda.get_device_capability())"
-if ($LASTEXITCODE -ne 0) { throw "Cannot identify the target GPU" }
+if ($LASTEXITCODE -ne 0) { throw "Cannot identify target GPU" }
 @'
 from importlib.metadata import distribution, version
 from pathlib import Path
@@ -38,7 +35,7 @@ import ctypes, os, shutil, sys
 if version("torch") != "2.10.0+cu130" or version("gsplat") != "1.5.3":
     raise RuntimeError("Expected torch 2.10.0+cu130 and gsplat 1.5.3")
 if not shutil.which("cl") or not shutil.which("ninja"):
-    raise RuntimeError("Use an x64 developer shell and put the render Scripts directory on PATH")
+    raise RuntimeError("Run inside an x64 VS Developer shell with ninja on PATH")
 
 def short(p):
     buf = ctypes.create_unicode_buffer(4096)
@@ -59,10 +56,11 @@ for name in ("TEMP", "TMP"):
 
 from torch.utils.cpp_extension import load
 build = Path(sys.argv[1]).resolve()
-build.mkdir(exist_ok=False)
+build.mkdir(parents=True, exist_ok=False)
 build = Path(short(build))
 src = build / "cuda"
 shutil.copytree(distribution("gsplat").locate_file("gsplat/cuda"), src)
+
 header = Path("c10/cuda/CUDACachingAllocator.h")
 target = build / "include" / header
 target.parent.mkdir(parents=True)
@@ -102,10 +100,4 @@ if ($LASTEXITCODE -ne 0) { throw "gsplat build failed" }
 $env:GSPLAT_CUDA_DIR = $native
 ```
 
-The last line of the Python build should name `gsplat_cuda.pyd`. Return to the [CUDA check](../README.md#verify-the-cuda-backend). A successful import alone does not exercise the native kernels.
-
-## 3. Keep the extension with the build
-
-Run [manifest creation](../README.md#3-create-the-private-input-manifest) with `$env:GSPLAT_CUDA_DIR` set. It records the extension directory as `gsplat_cuda_dir`. For an existing manifest, set that field before the first reconstruction stage. If running the standalone CUDA check in a later shell, set `$env:GSPLAT_CUDA_DIR` there again.
-
-If the build fails, check the **first** compiler or linker error above the final Ninja message. For missing tools, use the x64 developer shell and verify the C++ workload. For quoting errors, check for unmatched quotes in `PATH` and spaces in the working and toolkit paths. If you change Python, PyTorch, CUDA or target GPU architecture, rebuild and repeat the CUDA check.
+Set `GSPLAT_CUDA_DIR` to `$native` in any shell that runs `gaussian_capture` or downstream CUDA pipelines.

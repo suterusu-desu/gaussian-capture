@@ -143,13 +143,15 @@ def carve(
     clear=0.1,
     share=0.12,
     least=2,
+    cut=True,
     chunk=2_000_000,
 ):
     """Carve the hull from coverage (N, H, W), with the take of each view in `takes`.
 
     A voxel falls when more than `share` of the views that see it, and more than
     `least`, find less than `clear` coverage around it. Every take must agree,
-    except about backdrop under the cut, where one complete take is enough.
+    except about backdrop under the cut, where one complete take is enough. Pass
+    `cut=False` for a closed subject (full body or prop) whose lower end is a real surface.
     """
     device = coverage.device
     count, h, w = coverage.shape
@@ -169,7 +171,8 @@ def carve(
             coverage[j][None].float() / 255.0, 2 * margin + 1, 1, margin
         )
         subject = (near[0] >= clear).cpu().numpy()
-        mark = np.where(subject, SUBJECT, np.where(below_cut(subject), BELOW_CUT, 0))
+        under = below_cut(subject) if cut else np.zeros_like(subject)
+        mark = np.where(subject, SUBJECT, np.where(under, BELOW_CUT, 0))
         label[j] = torch.as_tensor(mark.reshape(-1).astype(np.uint8), device=device)
 
     project = torch.as_tensor(K @ W[:, :3], dtype=torch.float32, device=device)
