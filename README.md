@@ -143,6 +143,87 @@ at grazing angles. Large values detach shadows. The deep map assumes
 a piecewise linear cumulative transmittance, so increase `slices` if
 overlapping transparent layers are close together.
 
+## Reconstructing opaque surface detail
+
+When dense, overlapping Gaussians represent one surface, the nearest
+centres can sit several samples uphill from the ray intersection.
+Front-to-back integration of *colours* then moves a mark as the camera
+turns, even if the underlying geometry stays still.
+
+Use `gaussian_capture.surface_sampling` for appearance fitting or
+rendering at fixed geometry. Label each continuous surface with a
+positive integer and keep ordinary volume samples at zero. Use different
+labels on opposite sides of a fold or seam. Reuse labels on disjoint
+regions that cannot overlap in projection. Memory per draw grows with
+the number of distinct labels. Do not assign one label per primitive.
+
+```python
+import torch
+from gaussian_capture.raster import project
+from gaussian_capture.surface_sampling import Charts, sample_surface
+from gaussian_capture.aperture_sampling import Aperture
+
+charts = Charts.from_labels(labels)
+size = (width, height)
+plan = sample_surface(
+    centers, rotations, scales, opacity, normals, charts, W, K, size,
+    thickness=tangent_tolerance, ratio=0.52, radius=3,
+)
+
+def draw(values, intrinsics=K):
+    front, alpha, extra, _ = project(
+        centers, rotations, scales, opacity, values[:, :3], W,
+        intrinsics, values.new_zeros(3), size, extra=values[:, 3:],
+    )
+    return torch.cat((front, extra), -1), alpha[..., 0]
+
+# linear_rgb is (N, 3). Supply values at ALL contributors.
+color, alpha = plan.integrate(linear_rgb, draw)
+photo = color + (1 - alpha[..., None]) * background_linear
+
+# Optional four-ray quadrature for a curved chart with thin folds.
+# Pick a known site in that chart. Compact IDs follow sorted labels.
+filter_ = Aperture(plan, int(charts.index[site]))
+color, alpha = filter_.integrate(
+    linear_rgb, draw, centers, normals, scales, W, K,
+)
+```
+
+- Use outward, unit geometric normals. Choose `thickness` in scene units,
+  smaller than the separation of adjacent layers. It bounds distance from
+  the local tangent plane. Increase the pixel radius if rendering at much
+  higher magnification. The scale ratio changes only the projected
+  primitive footprint and keeps sensor variance intact.
+- A plan is valid for one pose, camera, shape and opacity. Recompute it
+  whenever any of those change. Gradients propagate through the supplied
+  radiance. Use the regular rasterizer when solving geometry.
+- For sparse shading, call `plan.required(visible_indices)` or
+  `filter_.required(visible_indices)`. A point with *zero* ordinary
+  visibility can matter to the reconstruction. Shade the returned
+  indices and scatter their values into a full-length tensor.
+- Chart masses come from the normal volume integral. Only the dominant
+  chart's conditional radiance is replaced. All other layers, additional
+  feature channels, and the centre alpha retain their original weights.
+  The optional aperture pass integrates the selected chart at four
+  offset rays where all five rays agree on its coverage. It costs four
+  additional raster passes and can soften small occlusion transitions.
+- Use the same sampling model in fitting and playback. Inspect moving
+  views, including grazing angles. Old colours may already compensate for
+  the previous directional offset.
+
+### A reciprocal diffuse lobe
+
+For a broad directional response, `relight.shading.projected_bias`
+bounds a world-space three-vector per sample using the material's
+diffuse albedo. Pass the result as `bias=` to `relight.shading.shade`.
+Transport material vectors with the surface before shading. On a
+Lambert substrate the modulation is the product of
+`g(w) = 1 + bias · (w - 2 normal / 3)` on the incident and outgoing
+directions. Its cosine-weighted hemispherical mean per direction is
+one. This property concerns the modulation alone. A layered scattering
+model still needs a separate energy audit. The option never emits
+radiance, adjusts opacity, or changes the specular or strand lobes.
+
 ## Tests
 
 ```sh

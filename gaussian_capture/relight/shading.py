@@ -136,7 +136,39 @@ def gather(weights, power):
     return torch.stack([(w * power[..., c]).sum(1) for c, w in enumerate(weights)], 1)
 
 
-def shade(m, normal, axis, view, light, *, parts=False, multi_lobe=False):
+def projected_bias(raw, albedo, *, maximum=0.52, budget=0.85):
+    """Bound a first moment of the diffuse response in the material frame.
+
+    On the positive hemisphere ||w - 2n/3|| <= sqrt(13)/3. The bound
+    limits both amplification and attenuation, and leaves an energy
+    budget above the brightest diffuse channel. It never adds power.
+    """
+    if not (0 <= maximum < 1 and 0 < budget <= 1):
+        raise ValueError("expected a subunit contrast and positive reflectance budget")
+    peak = albedo.amax(-1, keepdim=True).clamp_min(1e-6)
+    contrast = (budget / peak - 1.0).clamp(0.0, maximum)
+    return (3.0 / math.sqrt(13)) * contrast * raw / (
+        1.0 + raw.square().sum(-1, keepdim=True)
+    ).sqrt()
+
+
+def diffuse_moment(normal, bias, view, toward):
+    """Reciprocal material modulation for a broad directional diffuse lobe.
+
+    With g(w) = 1 + bias dot (w - 2 n / 3), the projected hemispherical
+    mean of g is exactly one. Multiply the diffuse BRDF by g(wi) g(wo).
+    Integrated over outgoing directions on a Lambert substrate, the
+    reflectance is therefore albedo * g(wi). Use projected_bias to keep
+    this bounded. The clamp applies outside the physical hemisphere, e.g.
+    when evaluating a wrapped diffuse model for subsurface transport.
+    """
+    off = 1.0 - (2.0 / 3.0) * (bias * normal).sum(-1, keepdim=True)
+    outgoing = off + (view * bias).sum(-1, keepdim=True)
+    incoming = off + along(toward, bias)
+    return outgoing.clamp_min(0.0) * incoming.clamp_min(0.0)
+
+
+def shade(m, normal, axis, view, light, *, parts=False, multi_lobe=False, bias=None):
     """Radiance (N, 3) toward the unit direction `view` under the rays of `light`.
 
     With `parts` the body, highlight and transmitted light come separately.
@@ -166,6 +198,9 @@ def shade(m, normal, axis, view, light, *, parts=False, multi_lobe=False):
         lobe, flat, behind = surface(
             q, normal[flesh], view[flesh], rays.toward, rays.spread
         )
+        if bias is not None:
+            gain = diffuse_moment(normal[flesh], bias[flesh], view[flesh], rays.toward)
+            flat = [w * gain for w in flat]
         seen = q.albedo * gather([w * rays.shade for w in flat], rays.power)
         body = body.index_add(0, flesh, seen)
         seen = gather(lobe * rays.shade, rays.power)
