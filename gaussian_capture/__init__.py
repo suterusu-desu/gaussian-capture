@@ -50,6 +50,10 @@ _EXPORTS: dict[str, str] = {
     "T": ".raster",
     "ensure_gsplat": ".raster",
     "project": ".raster",
+    "load_frames": ".reconstruct",
+    "load_mattes": ".reconstruct",
+    "make_splits": ".reconstruct",
+    "reconstruct_bundle": ".reconstruct",
 }
 
 __all__ = sorted(_EXPORTS)

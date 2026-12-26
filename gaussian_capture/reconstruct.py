@@ -1,0 +1,330 @@
+"""Standalone subject-agnostic capture-to-`splat-bundle` reconstruction pipeline."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from .bundle import validate_bundle, write_bundle
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+
+
+def load_frames(source: str | Path) -> np.ndarray:
+    """Load an RGB uint8 frame stack `(N, H, W, 3)` from a `.npy` file, image folder, or video."""
+    p = Path(source)
+    if not p.exists():
+        raise FileNotFoundError(p)
+    if p.is_dir():
+        files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS)
+        if not files:
+            raise ValueError(f"No image files found in directory: {p}")
+        frames = [np.asarray(Image.open(f).convert("RGB"), dtype=np.uint8) for f in files]
+        shapes = {im.shape for im in frames}
+        if len(shapes) != 1:
+            raise ValueError(f"Inconsistent image shapes in {p}: {sorted(shapes)}")
+        return np.stack(frames, axis=0)
+    suffix = p.suffix.lower()
+    if suffix == ".npy":
+        arr = np.load(p, allow_pickle=False)
+        if arr.ndim != 4 or arr.shape[-1] != 3 or arr.dtype != np.uint8 or len(arr) == 0:
+            raise ValueError(f"Expected non-empty RGB uint8 (N, H, W, 3) array in {p}, got {arr.shape} {arr.dtype}")
+        return np.ascontiguousarray(arr)
+    if suffix in VIDEO_EXTS:
+        import cv2
+
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            raise OSError(f"Failed to open video: {p}")
+        frames = []
+        try:
+            while True:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        finally:
+            cap.release()
+        if not frames:
+            raise ValueError(f"Video contained zero readable frames: {p}")
+        return np.stack(frames, axis=0).astype(np.uint8, copy=False)
+    raise ValueError(f"Unsupported frame source {p}; expected a .npy file, image folder, or video")
+
+
+def load_mattes(source: str | Path, expected_count: int, expected_hw: tuple[int, int]) -> np.ndarray:
+    """Load per-view mattes as uint8 `(N, H, W)`, `(N, H, W, 3)`, or `(N, H, W, 4)`."""
+    p = Path(source)
+    if not p.exists():
+        raise FileNotFoundError(p)
+    if p.is_dir():
+        files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS)
+        if len(files) != expected_count:
+            raise ValueError(f"Expected {expected_count} matte images in {p}, found {len(files)}")
+        arr = np.stack([np.asarray(Image.open(f), dtype=np.uint8) for f in files], axis=0)
+    elif p.suffix.lower() == ".npy":
+        arr = np.load(p, allow_pickle=False)
+    else:
+        raise ValueError(f"Unsupported matte source {p}; expected a .npy file or image directory")
+    if arr.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 mattes, got {arr.dtype}")
+    if arr.shape[0] != expected_count or arr.shape[1:3] != expected_hw:
+        raise ValueError(
+            f"Matte shape {arr.shape} does not match {expected_count} frames of size {expected_hw}"
+        )
+    if arr.ndim not in (3, 4) or (arr.ndim == 4 and arr.shape[3] not in (3, 4)):
+        raise ValueError(f"Expected matte shape (N, H, W), (N, H, W, 3), or (N, H, W, 4), got {arr.shape}")
+    return arr
+
+
+def make_splits(
+    num_views: int,
+    *,
+    holdout: Sequence[int] | None = None,
+    holdout_every: int = 12,
+) -> dict[str, list[int]]:
+    """Build disjoint `train` and `val` index lists for `num_views` calibrated views."""
+    if num_views < 2:
+        raise ValueError(f"Need at least 2 views to form train/val splits, got {num_views}")
+    if holdout is not None:
+        val = sorted({int(i) for i in holdout})
+        if any(i < 0 or i >= num_views for i in val):
+            raise ValueError(f"Holdout indices out of range for {num_views} views: {val}")
+    else:
+        if holdout_every < 2:
+            raise ValueError(f"holdout_every must be >= 2, got {holdout_every}")
+        val = list(range(holdout_every - 1, num_views, holdout_every))
+        if not val:
+            val = [num_views - 1]
+    val_set = set(val)
+    train = [i for i in range(num_views) if i not in val_set]
+    if not train:
+        raise ValueError("Holdout leaves zero training views")
+    return {"train": train, "val": val}
+
+
+def _load_scene_npz(path: Path, expected_views: int) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as data:
+        W = np.asarray(data["W"], dtype=np.float32)
+        K = np.asarray(data["K"], dtype=np.float32)
+        pts_key = "p" if "p" in data else ("xyz" if "xyz" in data else None)
+        if pts_key is None or "rgb" not in data:
+            raise ValueError(f"{path} must contain 'W', 'K', 'p' (or 'xyz'), and 'rgb'")
+        pts = np.asarray(data[pts_key], dtype=np.float32)
+        rgb = np.asarray(data["rgb"], dtype=np.uint8)
+        names = np.asarray(data["names"]) if "names" in data else None
+    if K.shape == (3, 3):
+        K = np.tile(K[None], (expected_views, 1, 1))
+    if W.shape != (expected_views, 4, 4) or K.shape != (expected_views, 3, 3):
+        raise ValueError(
+            f"Scene cameras {W.shape}/{K.shape} do not match {expected_views} frames"
+        )
+    if pts.ndim != 2 or pts.shape[1] != 3 or rgb.shape != pts.shape or len(pts) < 4:
+        raise ValueError(f"Invalid seed point cloud in {path}: pts={pts.shape}, rgb={rgb.shape}")
+    if not (np.isfinite(W).all() and np.isfinite(K).all() and np.isfinite(pts).all()):
+        raise ValueError(f"Non-finite camera or point values in {path}")
+    out: dict[str, np.ndarray] = {"W": W, "K": K, "p": pts, "rgb": rgb}
+    if names is not None:
+        out["names"] = names
+    return out
+
+
+def _write_png_sequence(frames: np.ndarray, directory: Path) -> list[Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for i, arr in enumerate(frames):
+        dst = directory / f"{i:05d}.png"
+        Image.fromarray(arr).save(dst)
+        paths.append(dst)
+    return paths
+
+
+def reconstruct_bundle(
+    sources: Sequence[str | Path] | dict[str, np.ndarray],
+    out_dir: str | Path,
+    *,
+    scene_npz: str | Path | None = None,
+    mattes: str | Path | np.ndarray | None = None,
+    hull: bool = False,
+    closed: bool = False,
+    hull_slack_mm: float = 3.0,
+    max_spacing: float = 9.0,
+    max_radius: float | None = 225.0,
+    epochs: int = 10,
+    sh_epochs: int = 0,
+    bg_value: float = 0.8,
+    bg_rgb: tuple[float, float, float] | None = None,
+    error_budget: int = 40_000,
+    holdout: Sequence[int] | None = None,
+    holdout_every: int = 12,
+    focal: float = 2200.0,
+    stride: int = 10,
+    device: str = "cuda",
+    seed: int = 57,
+    save_frames: bool = False,
+    export_ply: bool = True,
+    metadata: dict[str, Any] | None = None,
+    trainer: Callable[..., dict[str, np.ndarray]] | None = None,
+    sh_upgrader: Callable[..., dict[str, np.ndarray]] | None = None,
+) -> Path:
+    """Reconstruct a calibrated multi-view 3DGS cloud and write a validated `splat-bundle`.
+
+    Pass `scene_npz` to reuse pre-solved cameras and seed points, or omit it to run
+    `dense_register.register` on the input clips. Set `closed=True` for full bodies or
+    closed objects (disables the open-neck visual-hull cut) and `max_radius=None` to
+    remove the default 225 mm bust radial bound.
+    """
+    if isinstance(sources, dict):
+        clips = {str(k): np.asarray(v, dtype=np.uint8) for k, v in sources.items()}
+    else:
+        src_list = list(sources)
+        if not src_list:
+            raise ValueError("Provide at least one clip, image directory, or .npy frame stack")
+        clips = {}
+        for idx, item in enumerate(src_list):
+            p = Path(item)
+            key = p.stem if p.stem not in clips else f"{p.stem}_{idx}"
+            clips[key] = load_frames(p)
+
+    shapes = {arr.shape[1:] for arr in clips.values()}
+    if len(shapes) != 1:
+        raise ValueError(f"All clips must share the same (H, W, 3) frame shape, got {sorted(shapes)}")
+    images_u8 = np.concatenate(list(clips.values()), axis=0)
+    n_views, height, width, _ = images_u8.shape
+    take_labels = np.concatenate([np.full(len(arr), name) for name, arr in clips.items()])
+
+    if scene_npz is not None:
+        scene = _load_scene_npz(Path(scene_npz), n_views)
+    else:
+        from . import dense_register
+
+        views, grid = dense_register.register(
+            clips, device=device, focal=focal, stride=stride
+        )
+        names = [[f"{name}_{i:04d}" for i in range(len(arr))] for name, arr in clips.items()]
+        scene, _ = dense_register.tables(views, grid, names)
+
+    W = scene["W"]
+    K = scene["K"]
+    points_mm = scene["p"]
+    colors_u8 = scene["rgb"]
+    splits = make_splits(n_views, holdout=holdout, holdout_every=holdout_every)
+
+    matte_arr: np.ndarray | None = None
+    if mattes is not None:
+        matte_arr = (
+            np.asarray(mattes, dtype=np.uint8)
+            if isinstance(mattes, np.ndarray)
+            else load_mattes(mattes, n_views, (height, width))
+        )
+
+    outside = None
+    if hull:
+        if matte_arr is None:
+            raise ValueError("Visual-hull carving (`hull=True`) requires `mattes`")
+        import torch
+        from . import carve as carve_mod
+
+        train_ids = splits["train"]
+        if matte_arr.ndim == 3:
+            coverage = torch.as_tensor(matte_arr[train_ids], device=device)
+        else:
+            plate = np.array(bg_rgb if bg_rgb is not None else (bg_value,) * 3, dtype=np.float32)
+            coverage = carve_mod.matte_coverage(matte_arr, images_u8, train_ids, plate, device=device)
+        solid = carve_mod.carve(
+            coverage,
+            W[train_ids],
+            K[train_ids],
+            take_labels[train_ids],
+            cut=not closed,
+        )
+        points_mm, colors_u8 = carve_mod.seed(
+            solid,
+            points_mm,
+            colors_u8,
+            [images_u8[i] for i in train_ids],
+            coverage,
+            W[train_ids],
+            K[train_ids],
+        )
+        outside = lambda pts: solid.distance(pts) > hull_slack_mm
+
+    if trainer is None:
+        from .freespace import train_freespace_3dgs
+
+        trainer = train_freespace_3dgs
+    cloud = trainer(
+        W,
+        K,
+        images_u8,
+        points_mm,
+        colors_u8,
+        holdout=tuple(splits["val"]),
+        epochs=epochs,
+        bg_value=bg_value,
+        device=device,
+        seed=seed,
+        error_budget=error_budget,
+        outside=outside,
+        max_spacing=max_spacing,
+        max_radius=max_radius,
+    )
+
+    if sh_epochs > 0:
+        if sh_upgrader is None:
+            from .freespace import upgrade_freespace_sh3
+
+            sh_upgrader = upgrade_freespace_sh3
+        target_u8 = matte_arr if (matte_arr is not None and matte_arr.ndim == 4) else images_u8
+        cloud = sh_upgrader(
+            cloud,
+            W,
+            K,
+            target_u8,
+            bg_rgb=bg_rgb if bg_rgb is not None else (bg_value,) * 3,
+            holdout=tuple(splits["val"]),
+            epochs=sh_epochs,
+            original_u8=images_u8 if target_u8 is not images_u8 else None,
+            device=device,
+            seed=seed,
+        )
+
+    out = Path(out_dir)
+    frame_paths = _write_png_sequence(images_u8, out / "frames") if save_frames else None
+    matte_paths = (
+        _write_png_sequence(matte_arr, out / "mattes")
+        if (save_frames and matte_arr is not None)
+        else None
+    )
+
+    meta = {
+        "capture_mode": "provided_scene" if scene_npz is not None else "dense_register",
+        "closed_subject": bool(closed),
+        "hull_carved": bool(hull),
+        "max_radius_mm": max_radius,
+    }
+    if metadata:
+        meta.update(metadata)
+
+    bundle_path = write_bundle(
+        out,
+        W=W,
+        K=K,
+        resolution=(width, height),
+        splats=cloud,
+        points_mm=points_mm,
+        colors_u8=colors_u8,
+        frame_paths=frame_paths,
+        matte_paths=matte_paths,
+        splits=splits,
+        metadata=meta,
+        export_ply=export_ply,
+    )
+    issues = validate_bundle(bundle_path)
+    if issues:
+        raise RuntimeError(f"Reconstructed bundle failed validation: {'; '.join(issues)}")
+    return bundle_path

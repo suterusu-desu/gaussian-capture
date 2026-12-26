@@ -48,6 +48,7 @@ The library consumes multi-view turntable clips or calibrated image sets of a mo
 | [`error_volume`](gaussian_capture/error_volume.py) | Online tomographic error volume that relocates idle splats to high-error 3D regions at a fixed budget |
 | [`backing`](gaussian_capture/backing.py) | Recovers foreground coverage from paired backdrop plates |
 | [`relight`](gaussian_capture/relight/light.py) | Subject-agnostic linear lighting and Gaussian shading core |
+| [`reconstruct`](gaussian_capture/reconstruct.py) | Standalone end-to-end capture pipeline (clips/folders → dense registration → optional carving → 3DGS → `splat-bundle`) |
 | [`bundle`](gaussian_capture/bundle.py), [`export`](gaussian_capture/export.py) | Validated `gaussian-capture.bundle/1` directories plus 3DGRUT-compatible PLY and `KHR_gaussian_splatting` GLB export |
 
 ## Bundles and CLI
@@ -55,6 +56,8 @@ The library consumes multi-view turntable clips or calibrated image sets of a mo
 A `splat-bundle` is a self-contained handoff folder (`manifest.json`, `cameras.npz`, `splats.npz`) that downstream consumers like `gaussian-hair` read directly:
 
 ```sh
+gaussian-capture reconstruct orbit.mp4 vertical.mp4 --out path/to/bundle --save-frames
+gaussian-capture reconstruct body_orbit.mp4 --out path/to/body-bundle --closed --save-frames
 gaussian-capture validate path/to/bundle
 gaussian-capture info path/to/bundle
 gaussian-capture export path/to/bundle --ply object.ply --glb object.glb
