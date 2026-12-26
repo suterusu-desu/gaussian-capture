@@ -5,13 +5,15 @@ Calibrated multi-view 3D Gaussian Splatting capture, camera registration, visual
 `gaussian-capture` is the subject-agnostic capture layer at the root of the modular character stack — zero GNM, zero Blender, and zero anatomical assumptions:
 
 ```text
-gaussian-capture  ──►  splat-bundle (cameras + frames + 3DGS cloud)
-                       ├──► gaussian-head   (animatable GNM v4 3DGS & mesh heads)
-                       ├──► gaussian-hair   (head-agnostic 3DGS-to-strands groom fitting)
-                       └──► gaussian-body   (planned full-body fitting & rigging)
+gaussian-capture    ──►  splat-bundle (cameras + frames + 3DGS cloud)
+                                │
+                                ▼
+gaussian-gnm-fit    ──►  shaped GNM v4 mesh + unbroken rig + lookdev (.head, planned .body)
+                         ├──► gaussian-head-actor  (constrained, relightable 3DGS head actor)
+                         └──► gaussian-hair-groom  (head-agnostic 3DGS-to-strands hair groom)
 ```
 
-Companion repositories: [gaussian-head](https://github.com/suterusu-desu/gaussian-head) · [gaussian-hair](https://github.com/suterusu-desu/gaussian-hair). If you want an end-to-end animatable head, start with [gaussian-head](https://github.com/suterusu-desu/gaussian-head), which calls this library for capture and splat reconstruction.
+Companion repositories: [gaussian-gnm-fit](https://github.com/suterusu-desu/gaussian-gnm-fit) · [gaussian-head-actor](https://github.com/suterusu-desu/gaussian-head-actor) · [gaussian-hair-groom](https://github.com/suterusu-desu/gaussian-hair-groom). If you want an end-to-end animatable head, start with [gaussian-gnm-fit](https://github.com/suterusu-desu/gaussian-gnm-fit) (GNM mesh + lookdev) or [gaussian-head-actor](https://github.com/suterusu-desu/gaussian-head-actor) (volumetric 3DGS head), both of which call this library for capture and splat reconstruction.
 
 ## Install
 
@@ -53,7 +55,7 @@ The library consumes multi-view turntable clips or calibrated image sets of a mo
 
 ## Bundles and CLI
 
-A `splat-bundle` is a self-contained handoff folder (`manifest.json`, `cameras.npz`, `splats.npz`) that downstream consumers like `gaussian-hair` read directly:
+A `splat-bundle` is a self-contained handoff folder (`manifest.json`, `cameras.npz`, `splats.npz`) that downstream consumers like `gaussian-gnm-fit`, `gaussian-head-actor`, and `gaussian-hair-groom` read directly:
 
 ```sh
 gaussian-capture reconstruct orbit.mp4 vertical.mp4 --out path/to/bundle --save-frames
