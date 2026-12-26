@@ -122,6 +122,27 @@ optional screen-space prefilter of unresolved edge-on sheets, see
 [footprint.py](gaussian_capture/footprint.py). Use the filtered covariance
 only for that draw. Never serialize it as world geometry.
 
+## Casting shadows
+
+[Scene](gaussian_capture/relight/occlusion.py) combines opaque triangles
+with a separate transmittance volume of partially covering primitives.
+Give both the same bounding sphere, a set of receiver positions and
+unit normals, and a premultiplied splat rasterizer for the volume.
+`Scene.rays(lamp, xyz, normals, draw)` returns incident rays for
+`relight.shading.shade`. Rebuild the scene after deformation. For a
+distant source use angular radius in radians, and for a local source
+use a physical radius in the same units as distance. The finite lamp
+must lie outside the sphere.
+
+`Scene.cast` returns the visible fraction, the fraction transmitted
+by the volume alone, and the occluded depth moment. These quantities
+are independent of lamp power and can be reused for a change of colour
+or intensity. The solid test filters visibility using the local tangent
+plane. Tune `lift` and `bias` in world units and check narrow contacts
+at grazing angles. Large values detach shadows. The deep map assumes
+a piecewise linear cumulative transmittance, so increase `slices` if
+overlapping transparent layers are close together.
+
 ## Tests
 
 ```sh
