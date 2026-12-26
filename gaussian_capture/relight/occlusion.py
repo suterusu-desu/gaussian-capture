@@ -305,20 +305,32 @@ class Scene:
         medium_size=768,
         medium_lift=0.0,
         slices=32,
+        solid=None,
     ):
+        """Return direct visibility, medium transmission and solid separation.
+
+        Pass a DiskVisibility to replace the opaque depth map with rays.
+        In that mode only the true receiver lift and the ray tolerance are
+        applied. The raster bias and PCF sample count are map-specific.
+        """
         frame = basis(-toward)
         proj = Projection(self.center, frame, size, self.radius, distance)
-        z = depth_map(proj, self.vertices, self.faces)
         lifted = xyz + torch.as_tensor(lift, device=xyz.device)[..., None] * normals
-        blocked, depth = coverage(
-            proj,
-            z,
-            lifted,
-            normals,
-            bias=0.5 * proj.pixel if bias is None else bias,
-            spread=spread,
-            samples=samples,
-        )
+        if solid is None:
+            z = depth_map(proj, self.vertices, self.faces)
+            blocked, depth = coverage(
+                proj,
+                z,
+                lifted,
+                normals,
+                bias=0.5 * proj.pixel if bias is None else bias,
+                spread=spread,
+                samples=samples,
+            )
+        else:
+            blocked, depth = solid.coverage(
+                proj, self.vertices, self.faces, lifted, spread
+            )
         depth = (depth + blocked * ((xyz - lifted) @ frame[2])).clamp_min(0.0)
         if self.medium is None or not len(self.medium.x):
             veil = torch.ones_like(blocked)

@@ -44,5 +44,8 @@ gaussian-capture = "gaussian_capture.cli:main"
 [tool.setuptools.packages.find]
 include = ["gaussian_capture*"]
 
+[tool.setuptools.package-data]
+"gaussian_capture.relight" = ["emitter.cu"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
