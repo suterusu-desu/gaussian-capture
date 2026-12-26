@@ -11,6 +11,8 @@ gaussian-capture  ──►  splat-bundle (cameras + calibrated frames + 3DGS cl
                        └──► gaussian-body   (future full-body fitting & rigging)
 ```
 
+Companion repositories: [gaussian-head](https://github.com/suterusu-desu/gaussian-head) · [gaussian-hair](https://github.com/suterusu-desu/gaussian-hair).
+
 It contains **zero GNM**, **zero Blender**, and **zero subject-specific anatomy** — the same capture pipeline reconstructs heads, hair, bodies, or props.
 
 ## Capabilities
