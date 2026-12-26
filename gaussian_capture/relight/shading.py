@@ -96,6 +96,26 @@ def strand(m, axis, view, toward, spread):
     return highlight * cos_i, body * cos_i
 
 
+def half_vector(nl, nv, vl, spread):
+    """Signed half-vector cosine and projected radius for a finite source.
+
+    Normalizing L + V maps one tangent of a circular light to half
+    its radius, the perpendicular tangent to 1/(2 V.H) of the radius.
+    Match their product with a circular footprint before calling widened,
+    which already accounts for the first factor of two. This is an
+    area approximation. Resolve large, partially occluded lights with
+    multiple samples. A point source has zero footprint at all angles.
+
+    Use the signed dot products even on the silhouette. Clamping one
+    before forming N.H can manufacture perfect mirror alignment for a
+    direction that actually lies behind the surface.
+    """
+    length = (2.0 + 2.0 * vl).clamp_min(1e-6).sqrt()
+    nh = ((nl + nv) / length).clamp(0.0, 1.0)
+    vh = (0.5 * length).clamp_max(1.0)
+    return nh, vh, spread * vh.rsqrt()
+
+
 def surface(m, normal, view, toward, spread):
     """Lobes times the cosine: highlight, body per color, and light from behind."""
     nl = along(toward, normal)
@@ -103,11 +123,9 @@ def surface(m, normal, view, toward, spread):
     # The far wall of the head can show from the inside through a gap. It returns no
     # light there. Bent normals cross that line at the outline, so fade it out.
     outside, inner = (1.0 + 20.0 * nv).clamp(0.0, 1.0), (1.0 + 2.0 * nv).clamp(0.0, 1.0)
+    nh, vh, spread = half_vector(nl, nv, along(toward, view), spread)
     nv = nv.clamp(1e-3, 1.0)
     lit = nl.clamp(0.0, 1.0)
-    vl = along(toward, view)
-    length = (2.0 + 2.0 * vl).clamp_min(1e-6).sqrt()
-    nh, vh = ((nl + nv) / length).clamp(0.0, 1.0), (0.5 * length).clamp(0.0, 1.0)
 
     base, film = m.roughness.square()[:, None], m.coat_roughness.square()[:, None]
     f0, wet = m.specular[:, None], m.coat[:, None]
