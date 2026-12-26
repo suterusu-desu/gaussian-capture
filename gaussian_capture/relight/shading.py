@@ -136,7 +136,7 @@ def gather(weights, power):
     return torch.stack([(w * power[..., c]).sum(1) for c, w in enumerate(weights)], 1)
 
 
-def shade(m, normal, axis, view, light, *, parts=False):
+def shade(m, normal, axis, view, light, *, parts=False, multi_lobe=False):
     """Radiance (N, 3) toward the unit direction `view` under the rays of `light`.
 
     With `parts` the body, highlight and transmitted light come separately.
@@ -145,7 +145,18 @@ def shade(m, normal, axis, view, light, *, parts=False):
     strands, flesh = (torch.nonzero(use)[:, 0] for use in (m.hair, ~m.hair))
     if len(strands):
         q, rays = m[strands], light[strands]
-        lobe, flat = strand(q, axis[strands], view[strands], rays.toward, rays.spread)
+        if multi_lobe:
+            from .filament import filament
+
+            t, v = axis[strands], view[strands]
+            lobe, flat = filament(
+                along(rays.toward, t).clamp(-1., 1.),
+                (t*v).sum(-1, keepdim=True).clamp(-1., 1.),
+                along(rays.toward, v),
+                q.roughness[:, None].square(), q.specular[:, None], rays.spread,
+            )
+        else:
+            lobe, flat = strand(q, axis[strands], view[strands], rays.toward, rays.spread)
         seen = q.albedo * gather(flat * rays.shade, rays.power)
         body = body.index_add(0, strands, seen)
         seen = gather(lobe * rays.shade, rays.power)

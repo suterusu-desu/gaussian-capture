@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .directional import axis_energy, edge_tensor
 from .geometry import quat_to_rotmat
 from .losses import ssim_map
 
@@ -391,9 +392,9 @@ def rank(value):
 
 
 def subject_mask(target, background, reach=9):
-    """Photographed subject on a light backdrop, dilated past its loose hair."""
-    skin = target[..., 0] - target[..., 2]
-    mask = (skin > 0.058) | (target.mean(-1) < background - 0.087)
+    """Photographed subject on a gray backdrop, including a narrow boundary band."""
+    chroma = target.amax(-1) - target.amin(-1)
+    mask = (chroma > 0.058) | ((target.mean(-1) - background).abs() > 0.087)
     return F.max_pool2d(mask[None, None].float(), reach, 1, reach // 2)[0, 0]
 
 
@@ -440,7 +441,7 @@ class ErrorGuide:
     def gamma(self):
         return min(1.0, self.steps / self.warmup)
 
-    def observe(self, x, q, s, o, W, K, pred, target, *, weight=None, motion=None):
+    def observe(self, x, q, s, o, W, K, pred, target, *, weight=None, motion=None, votes=None):
         """Fit the volume to one view, then project it back onto the splats (Eq. 10)."""
         if len(x) != len(self.score):
             raise ValueError(
@@ -457,7 +458,10 @@ class ErrorGuide:
             z = z - center
         # Blending weights are the gradient of a channel that is zero everywhere.
         # Random pixel signs turn that sum into an estimate of the squared weights.
-        probe = torch.zeros((len(x), 4), device=x.device, requires_grad=True)
+        if votes is not None and votes.shape != (len(x), 3):
+            raise ValueError("Expected one vote per principal axis and splat")
+        channels = 4 if votes is None else 7
+        probe = torch.zeros((len(x), channels), device=x.device, requires_grad=True)
         sign = (
             2.0
             * torch.randint(0, 2, (h, w, 2), device=x.device, generator=self.generator)
@@ -503,11 +507,17 @@ class ErrorGuide:
             readout = (
                 image[..., 2] * tau + image[..., 3] + (image[..., 4:6] * sign).sum(-1)
             )
+            if votes is not None:
+                detail = edge_tensor(target.detach(), pred.detach())
+                readout = readout + (image[..., 6:9] * detail).sum(-1)
             grad = torch.autograd.grad(readout.sum(), probe)[0]
         with torch.no_grad():
             self.score += grad[:, 0].clamp_min(0.0)
             self.weight += grad[:, 1].clamp_min(0.0)
-            self.square += grad[:, 2:].square().mean(1)
+            self.square += grad[:, 2:4].square().mean(1)
+            if votes is not None:
+                support = quat_to_rotmat(q) * s[:, None, :]
+                votes += axis_energy(x, support, W, K, grad[:, 4:7])
             radii = info["radii"][0]
             self.seen += (radii.amax(-1) if radii.ndim > 1 else radii) > 0
         self.steps += 1
@@ -551,9 +561,12 @@ class ErrorGuide:
 
 
 @torch.no_grad()
-def split_offsets(q, s):
-    """Offset and log shrinkage that split a Gaussian along its longest axis."""
-    major, axis = s.max(1)
+def split_offsets(q, s, axis=None):
+    """Offset and log shrinkage along the chosen axis, defaulting to the longest."""
+    if axis is None:
+        major, axis = s.max(1)
+    else:
+        major = s.gather(1, axis[:, None]).squeeze(1)
     offset = (
         quat_to_rotmat(q)[torch.arange(len(s), device=s.device), :, axis]
         * major[:, None]
@@ -568,14 +581,14 @@ def shared_opacity(logit):
 
 
 @torch.no_grad()
-def relocate_splats(params, optimizer, sources, targets):
+def relocate_splats(params, optimizer, sources, targets, *, axis=None):
     """Overwrite `targets` with a half of each source. The number of splats never changes."""
     if len(sources) != len(targets) or torch.isin(sources, targets).any():
         raise ValueError("Relocation needs one surviving source per moved splat")
     if not len(sources):
         return
     x, q, log_s, logit = params[:4]
-    offset, shrink = split_offsets(F.normalize(q[sources], dim=1), log_s[sources].exp())
+    offset, shrink = split_offsets(F.normalize(q[sources], dim=1), log_s[sources].exp(), axis)
     log_s[sources] += shrink
     logit[sources] = shared_opacity(logit[sources])
     for t in params:

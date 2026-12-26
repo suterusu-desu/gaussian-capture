@@ -5,17 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import numpy as np
-from scipy.spatial import cKDTree
 import torch
 import torch.nn.functional as F
+from scipy.spatial import cKDTree
 
-from .raster import C0, T, ensure_gsplat
 from .backing import PhotographicBacking
 from .data import DEFAULT_NEUTRAL_CHECK
+from .directional import choose_axes
 from .error_volume import ErrorGuide, ErrorVolume, relocate_splats, subject_mask
+from .growth import grow_cloud
 from .losses import (
-    FeatureLoss,
     PLAIN,
+    FeatureLoss,
     Refinement,
     ViewGate,
     at_rate,
@@ -26,6 +27,8 @@ from .losses import (
     over_backdrop,
     random_backdrop,
 )
+from .raster import C0, T, ensure_gsplat
+from .sampling import angular_weights, draw_epoch
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -62,20 +65,28 @@ def _draw_freespace(
     W: torch.Tensor,
     K: torch.Tensor,
     bg: torch.Tensor,
-    res: int = 720,
+    res: int | tuple[int, int] = 720,
     eps: float = 0.15,
     *,
     with_alpha: bool = False,
     absgrad: bool = False,
+    filter_sheets: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     rasterization, _ = ensure_gsplat()
     x, q, s, o, c = data[:5]
+    width, height = (res, res) if isinstance(res, int) else res
+    covars = None
+    if filter_sheets:
+        from .footprint import sheet_footprint
+
+        covars, o = sheet_footprint(x, q, s, o, W, K, eps2d=eps)
+        q = s = None
     degree = None
     if len(data) > 5:
         degree = 3
         c = torch.cat([((c - 0.5) / C0)[:, None], data[5]], 1)
     rgb, a, info = rasterization(
-        x, q, s, o, c, W[None], K[None], res, res,
+        x, q, s, o, c, W[None], K[None], width, height, covars=covars,
         packed=False, eps2d=eps, near_plane=1.0, far_plane=5000.0, sh_degree=degree, absgrad=absgrad,
     )
     image = rgb[0] + (1.0 - a[0]) * bg
@@ -103,6 +114,10 @@ def train_freespace_3dgs(
     outside: Callable[[torch.Tensor], torch.Tensor] | None = None,
     max_spacing: float = 9.0,
     max_radius: float | None = 225.0,
+    growth_steps: int = 0,
+    takes: np.ndarray | None = None,
+    crossing: float | None = None,
+    directional: bool = False,
 ) -> dict[str, np.ndarray]:
     """Optimize a free-space multiview 3DGS field directly in capture-space millimeters.
 
@@ -115,6 +130,19 @@ def train_freespace_3dgs(
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed + 36)
     dev = torch.device(device)
+
+    train_ids = [i for i in range(len(W_np)) if i not in holdout]
+    labels = np.zeros(len(W_np), dtype=int) if takes is None else np.asarray(takes)
+    weights = None if crossing is None else angular_weights(W_np, train_ids, labels, crossing=crossing)
+    if growth_steps < 0 or (growth_steps and init_cloud is not None):
+        raise ValueError("Use a nonnegative growth budget or an existing initial cloud")
+    if growth_steps:
+        init_cloud = grow_cloud(
+            W_np, K_np, points_mm, colors_u8, images_u8, steps=growth_steps,
+            bg=bg_value, holdout=holdout, outside=outside, device=device,
+            max_radius=max_radius, max_spacing=max_spacing, weights=weights, seed=seed,
+        )
+        torch.manual_seed(seed)
 
     W = T(W_np, device=dev)
     K = T(K_np, device=dev)
@@ -145,12 +173,16 @@ def train_freespace_3dgs(
     def field():
         return [x, F.normalize(q, dim=1), s.exp().clamp(0.017, 12.0), o.sigmoid(), c.sigmoid()]
 
-    train_ids = [i for i in range(len(W)) if i not in holdout]
-    res = int(images_u8.shape[1])
+    res = (int(images_u8.shape[2]), int(images_u8.shape[1]))
+    votes = None
+    if directional and error_budget:
+        takes_used, groups = np.unique(labels[train_ids], return_inverse=True)
+        by_view = dict(zip(train_ids, groups, strict=True))
+        votes = x.new_zeros((len(takes_used), len(x), 3))
     guide, step = None, 0
     if error_budget:
-        distance = float(W[:, 2, 3].median())
-        volume = ErrorVolume(x.detach().cpu().numpy(), error_budget, pixel=3.0 * distance / float(K[:, 0, 0].median()),
+        distance = float(W[train_ids, 2, 3].median())
+        volume = ErrorVolume(x.detach().cpu().numpy(), error_budget, pixel=3.0 * distance / float(K[train_ids, 0, 0].median()),
                              distance=distance, steps=refine[1], seed=seed, device=dev)
         guide = ErrorGuide(volume, len(x), warmup=refine[0], seed=seed)
         pull = x.new_zeros((len(x), 2))
@@ -158,7 +190,7 @@ def train_freespace_3dgs(
         if ep in (5, 8):
             for g in opt.param_groups:
                 g["lr"] *= 0.52
-        for j in rng.permutation(train_ids):
+        for j in draw_epoch(train_ids, rng, weights):
             step += 1
             opt.zero_grad(set_to_none=True)
             a = field()
@@ -173,14 +205,26 @@ def train_freespace_3dgs(
             if watch:
                 grad = means.absgrad[0].norm(dim=-1)
                 pull += torch.stack((grad, (grad > 0).float()), 1)
-                guide.observe(*a[:4], W[j], K[j], pred, target, weight=subject_mask(target, bg_value))
+                guide.observe(
+                    *a[:4], W[j], K[j], pred, target, weight=subject_mask(target, bg_value),
+                    votes=votes[by_view[j]] if votes is not None else None,
+                )
                 if step >= refine[0] and step % refine[2] == 0:
                     everything = torch.ones(len(x), dtype=torch.bool, device=dev)
                     idle = guide.redundant(everything)
                     if outside is not None:
                         idle |= outside(x)
                     sources = guide.sources(pull[:, 0] / pull[:, 1].clamp_min(1.0), int(idle.sum()), ~idle)
-                    relocate_splats([x, q, s, o, c], opt, sources, torch.where(idle)[0][:len(sources)])
+                    axis = None
+                    if votes is not None:
+                        sizes, axes = s.detach()[sources].exp().sort(descending=True)
+                        chosen = choose_axes(axes, sizes, votes[:, sources])
+                        axis = chosen[:, 0]
+                        print("Changed split direction", int((axis != axes[:, 0]).sum()), flush=True)
+                        votes.zero_()
+                    relocate_splats(
+                        [x, q, s, o, c], opt, sources, torch.where(idle)[0][:len(sources)], axis=axis
+                    )
                     guide.volume.relocate()
                     if step < refine[0] + refine[2] or step + refine[2] > refine[1]:
                         print("Relocated", len(sources), "of", len(x), "splats at", step, flush=True)
@@ -206,6 +250,8 @@ def upgrade_freespace_sh3(
     device: str = "cuda",
     seed: int = 57,
     refinement: Refinement = PLAIN,
+    takes: np.ndarray | None = None,
+    crossing: float | None = None,
 ) -> dict[str, np.ndarray]:
     """Refine a free-space 3DGS field with degree-3 spherical harmonics against matted multiview photos.
 
@@ -245,7 +291,9 @@ def upgrade_freespace_sh3(
 
     schedule = [1.0, 0.93, 0.80, 0.63, 0.50, 0.34, 0.22, 0.13, 0.085, 0.05]
     train_ids = [i for i in range(len(W)) if i not in holdout]
-    res = int(rgba_u8.shape[1])
+    labels = np.zeros(len(W_np), dtype=int) if takes is None else np.asarray(takes)
+    weights = None if crossing is None else angular_weights(W_np, train_ids, labels, crossing=crossing)
+    res = (int(rgba_u8.shape[2]), int(rgba_u8.shape[1]))
     pair = PhotographicBacking(original_u8, rgba_u8.shape, train_ids, dev) if original_u8 is not None else None
     if refinement.backdrop and pair is None:
         raise ValueError("Random backdrops need the original photographs beside the mattes")
@@ -257,7 +305,8 @@ def upgrade_freespace_sh3(
         at_rate(opt, schedule[min(ep, len(schedule) - 1)])
         if gate is not None and ep == 1:
             glossy = gate.close(H)
-        for j in rng.permutation(train_ids):
+        # Probe the SH gradient once per distinct training frame before oversampling.
+        for j in draw_epoch(train_ids, rng, None if gate is not None and ep == 0 else weights):
             step += 1
             opt.zero_grad(set_to_none=True)
             pred, alpha = _draw_freespace(current_cloud(), W[j], K[j], bg, res=res, with_alpha=True)

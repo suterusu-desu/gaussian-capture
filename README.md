@@ -55,7 +55,7 @@ The library consumes multi-view turntable clips or calibrated image sets of a mo
 
 ## Bundles and CLI
 
-A `splat-bundle` is a self-contained handoff folder (`manifest.json`, `cameras.npz`, `splats.npz`) that downstream consumers like `gaussian-gnm-fit`, `gaussian-head-actor`, and `gaussian-hair-groom` read directly:
+A `splat-bundle` is a self-contained handoff folder (`manifest.json`, `cameras.npz`, `splat.npz`) that downstream consumers like `gaussian-gnm-fit`, `gaussian-head-actor`, and `gaussian-hair-groom` read directly:
 
 ```sh
 gaussian-capture reconstruct orbit.mp4 vertical.mp4 --out path/to/bundle --save-frames
@@ -66,6 +66,54 @@ gaussian-capture export path/to/bundle --ply object.ply --glb object.glb
 ```
 
 See the header of [`bundle.py`](gaussian_capture/bundle.py) for the exact schema.
+
+## Reconstructing fine detail
+
+Use full-resolution, synchronized stacks. The commands below use three aligned
+inputs in calibration order.
+
+* `photos.npy` contains the original RGB uint8 images on a gray backing.
+* `targets.npy` contains that same subject composited on a contrasting
+  background. Supply its actual RGB triplet in [0, 1]. An alpha-only stack
+  can seed carving, but cannot supervise the second RGB plate.
+* `scene.npz` contains world-to-camera `W`, pixel intrinsics `K`, seed
+  points `p` in millimetres and uint8 `rgb`. Optionally include a length-N
+  `take_ids` vector and fixed, disjoint `train`, `val` index vectors.
+  If you need a strict holdout, register using training images separately
+  and provide the calibrated scene. Automatic registration uses all inputs.
+
+```sh
+gaussian-capture reconstruct photos.npy --scene scene.npz --mattes targets.npy --hull --bg 0.8 --bg-rgb 0.1 0.1 0.1 --growth-steps 4200 --directional --crossing 0.15 --sh-epochs 10 --view-ratio 0.2 --out coarse
+gaussian-capture refine coarse targets.npy --bg-rgb 0.1 0.1 0.1 --extra 30000 --error-budget 40000 --crossing 0.15 --view-ratio 0.2 --out detail
+gaussian-capture refine detail targets.npy --bg-rgb 0.1 0.1 0.1 --photos photos.npy --out fine
+gaussian-capture validate fine
+gaussian-capture observe fine photos.npy observations.npz --lines
+```
+
+Reconstruction first grows a sparse initialization by splitting visible
+high-gradient supports. Set `--growth-steps 0` to disable it. With multiple
+takes, `--crossing` balances angular coverage and gives extra weight to
+intersections. `--directional` uses cross-take error votes to choose a split
+axis. Sparse SH selection uses a gradient probe and requires at least two SH
+epochs. A downstream material solver should still separate specular reflectance.
+
+Each optional refinement writes a new volume and keeps calibration and
+held indices fixed. `--extra` is an upper bound on additional primitives.
+The error budget moves underused capacity into residual detail after two
+uniform epochs. Run this before a paired pass. The paired pass checks
+unsupported material against exterior rays and measures transmission on
+both plates. A misregistered matte can damage detail, so inspect motion
+against both backings before choosing a stage.
+
+`observe` uses compositing weights to estimate colour, variance, visible
+mass, view count and optional unoriented tangents for each primitive. Low
+confidence can indicate weak texture or insufficient angular coverage.
+Recompute observations after calibration or primitive edits. The geometry
+fingerprint includes the training indices. For attribution on an individual
+ray, see [contributions.py](gaussian_capture/contributions.py). For an
+optional screen-space prefilter of unresolved edge-on sheets, see
+[footprint.py](gaussian_capture/footprint.py). Use the filtered covariance
+only for that draw. Never serialize it as world geometry.
 
 ## Tests
 

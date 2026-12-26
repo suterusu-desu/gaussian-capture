@@ -116,7 +116,7 @@ def _load_scene_npz(path: Path, expected_views: int) -> dict[str, np.ndarray]:
             raise ValueError(f"{path} must contain 'W', 'K', 'p' (or 'xyz'), and 'rgb'")
         pts = np.asarray(data[pts_key], dtype=np.float32)
         rgb = np.asarray(data["rgb"], dtype=np.uint8)
-        names = np.asarray(data["names"]) if "names" in data else None
+        extras = {key: data[key] for key in ("names", "train", "val", "take_ids") if key in data}
     if K.shape == (3, 3):
         K = np.tile(K[None], (expected_views, 1, 1))
     if W.shape != (expected_views, 4, 4) or K.shape != (expected_views, 3, 3):
@@ -128,8 +128,7 @@ def _load_scene_npz(path: Path, expected_views: int) -> dict[str, np.ndarray]:
     if not (np.isfinite(W).all() and np.isfinite(K).all() and np.isfinite(pts).all()):
         raise ValueError(f"Non-finite camera or point values in {path}")
     out: dict[str, np.ndarray] = {"W": W, "K": K, "p": pts, "rgb": rgb}
-    if names is not None:
-        out["names"] = names
+    out.update(extras)
     return out
 
 
@@ -154,6 +153,10 @@ def reconstruct_bundle(
     hull_slack_mm: float = 3.0,
     max_spacing: float = 9.0,
     max_radius: float | None = 225.0,
+    growth_steps: int = 4290,
+    crossing: float | None = None,
+    directional: bool = False,
+    view_ratio: float = 1.0,
     epochs: int = 10,
     sh_epochs: int = 0,
     bg_value: float = 0.8,
@@ -208,12 +211,26 @@ def reconstruct_bundle(
         names = [[f"{name}_{i:04d}" for i in range(len(arr))] for name, arr in clips.items()]
         scene, _ = dense_register.tables(views, grid, names)
 
+    if "take_ids" in scene:
+        take_labels = np.asarray(scene["take_ids"])
+        if take_labels.shape != (n_views,):
+            raise ValueError("Scene take_ids must have one entry per camera")
+    if "val" in scene:
+        if holdout is not None and set(holdout) != set(scene["val"]):
+            raise ValueError("Cannot override the calibrated scene's held views")
+        holdout = scene["val"].tolist()
     W = scene["W"]
     K = scene["K"]
     points_mm = scene["p"]
     colors_u8 = scene["rgb"]
     splits = make_splits(n_views, holdout=holdout, holdout_every=holdout_every)
 
+    if "train" in scene and sorted(scene["train"].tolist()) != splits["train"]:
+        raise ValueError("Scene train and validation indices do not partition the capture")
+    if growth_steps < 0 or not 0 < view_ratio <= 1 or (crossing is not None and not 0 <= crossing < 1):
+        raise ValueError("Invalid growth budget, view ratio or crossing weight")
+    if view_ratio < 1 and sh_epochs < 2:
+        raise ValueError("Sparse harmonics require a probe epoch and at least one fit epoch")
     matte_arr: np.ndarray | None = None
     if mattes is not None:
         matte_arr = (
@@ -223,12 +240,17 @@ def reconstruct_bundle(
         )
 
     outside = None
+    room = None
     if hull:
         if matte_arr is None:
             raise ValueError("Visual-hull carving (`hull=True`) requires `mattes`")
         import torch
-        from . import carve as carve_mod
 
+        from . import carve as carve_mod
+        from .freespace import usable_points
+
+        if growth_steps:
+            room = int(usable_points(points_mm, max_spacing=max_spacing, max_radius=max_radius)[1].sum())
         train_ids = splits["train"]
         if matte_arr.ndim == 3:
             coverage = torch.as_tensor(matte_arr[train_ids], device=device)
@@ -251,12 +273,18 @@ def reconstruct_bundle(
             W[train_ids],
             K[train_ids],
         )
-        outside = lambda pts: solid.distance(pts) > hull_slack_mm
+        def outside(pts):
+            return solid.distance(pts) > hull_slack_mm
 
+    options = {}
     if trainer is None:
         from .freespace import train_freespace_3dgs
 
         trainer = train_freespace_3dgs
+        options.update(
+            growth_steps=growth_steps, crossing=crossing, directional=directional,
+            takes=take_labels, room=room,
+        )
     cloud = trainer(
         W,
         K,
@@ -272,13 +300,19 @@ def reconstruct_bundle(
         outside=outside,
         max_spacing=max_spacing,
         max_radius=max_radius,
+        **options,
     )
 
     if sh_epochs > 0:
+        sh_options = {}
         if sh_upgrader is None:
             from .freespace import upgrade_freespace_sh3
+            from .losses import Refinement
 
             sh_upgrader = upgrade_freespace_sh3
+            sh_options.update(
+                takes=take_labels, crossing=crossing, refinement=Refinement(view_ratio=view_ratio)
+            )
         target_u8 = matte_arr if (matte_arr is not None and matte_arr.ndim == 4) else images_u8
         cloud = sh_upgrader(
             cloud,
@@ -291,6 +325,7 @@ def reconstruct_bundle(
             original_u8=images_u8 if target_u8 is not images_u8 else None,
             device=device,
             seed=seed,
+            **sh_options,
         )
 
     out = Path(out_dir)
@@ -306,6 +341,11 @@ def reconstruct_bundle(
         "closed_subject": bool(closed),
         "hull_carved": bool(hull),
         "max_radius_mm": max_radius,
+        "take_ids": np.unique(take_labels, return_inverse=True)[1].tolist(),
+        "growth_steps": options.get("growth_steps"),
+        "crossing": crossing,
+        "directional": directional,
+        "view_ratio": view_ratio,
     }
     if metadata:
         meta.update(metadata)
