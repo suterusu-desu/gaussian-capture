@@ -216,10 +216,17 @@ def coverage(projection, image, xyz, normal, *, bias, spread=0.0, samples=1):
 
 @dataclass
 class Medium:
+    """A translucent caster. Set pixel_variance for conservative depth filtering.
+
+    Supply the actual low-pass variance added by draw in square pixels. None
+    keeps the original uncorrected peak and linear depth interpolation.
+    """
+
     x: torch.Tensor
     q: torch.Tensor
     s: torch.Tensor
     o: torch.Tensor
+    pixel_variance: float | None = None
 
 
 def deep_map(projection, cloud, draw, slices=32):
@@ -242,6 +249,10 @@ def deep_map(projection, cloud, draw, slices=32):
         1, torch.stack([i, i + 1], 1), torch.stack([1 - (coord - i), coord - i], 1)
     )
     scale, w, k = projection.camera()
+    if cloud.pixel_variance is not None:
+        from .deep_transport import conserving_draw
+
+        draw = conserving_draw(draw, variance=cloud.pixel_variance)
     color = draw(
         loc * scale, cloud.q, cloud.s * scale, cloud.o, layers, w, k, projection.size
     )[0]
@@ -315,8 +326,13 @@ class Scene:
             small = Projection(
                 self.center, frame, min(medium_size, size), self.radius, distance
             )
+            sample = transmission
+            if self.medium.pixel_variance is not None:
+                from .deep_transport import optical_transmission
+
+                sample = optical_transmission
             tex = deep_map(small, self.medium, draw, slices)
-            veil = transmission(small, tex, xyz, medium_lift)
+            veil = sample(small, tex, xyz, medium_lift)
         return (1.0 - blocked) * veil, veil, depth
 
     def rays(self, lamp, xyz, normals, draw, **kwargs):

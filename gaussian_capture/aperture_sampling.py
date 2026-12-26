@@ -26,12 +26,14 @@ def _ramp(x, low, high):
 def _support(moments):
     """Depth spread in footprint units, plus loss of normal coherence."""
     mass = moments[..., 0].clamp_min(1e-7)
-    mean, square, radius = (moments[..., 1:4] / mass[..., None]).unbind(-1)
+    front = moments[..., 1].clamp_min(1e-7)
+    mean, square, radius = (moments[..., 2:5] / front[..., None]).unbind(-1)
     # Normalize by physical footprint, not a fixed length in scene units.
     safe = torch.where(radius > 0, radius, torch.ones_like(radius))
     spread = ((square - mean.square()).clamp_min(0) / safe).sqrt()
-    coherence = moments[..., 4:7].norm(dim=-1) / mass
-    step = torch.maximum(_ramp(spread, 1, 3), 1 - _ramp(coherence, 0.90, 0.985))
+    coherence = moments[..., 5:8].norm(dim=-1) / mass
+    depth = _ramp(spread, 1, 3) * _ramp(front / mass, 0.12, 0.50)
+    step = torch.maximum(depth, 1 - _ramp(coherence, 0.90, 0.985))
     # A neighboring occlusion can span this pixel's sensor aperture.
     # Extend only the scalar gate. No color is filtered across pixels.
     step = step * _ramp(mass, 0.94, 0.9995)
@@ -101,8 +103,21 @@ class Aperture:
             origin = x.mean(0)
             depth = (x - origin) @ view[2, :3]
             radius = scales.amax(1).square()
+            # Even a tiny transmittance tail can reach a distant back wall
+            # of the same closed sheet. It must not dominate depth variance.
+            # Keep the original mass and all normals for coverage/coherence.
+            eye = -(view[:3, :3].T @ view[:3, 3])
+            facing = (F.normalize(eye - x, dim=1) * normal).sum(1)
+            front = _ramp(facing, -0.50, -0.08)
             terms = torch.stack(
-                (torch.ones_like(depth), depth, depth.square(), radius), 1
+                (
+                    torch.ones_like(depth),
+                    front,
+                    front * depth,
+                    front * depth.square(),
+                    front * radius,
+                ),
+                1,
             )
             moments = torch.where(selected, torch.cat((terms, normal), 1), 0.0)
 
@@ -113,7 +128,7 @@ class Aperture:
         center, alpha = self.plan.integrate(
             pack, lambda f: rasterize(f, intrinsics), channels=channels
         )
-        primary, rest, stats = center.split((features.shape[1], channels, 7), -1)
+        primary, rest, stats = center.split((features.shape[1], channels, 8), -1)
         mass = stats[..., 0]
         lowest = mass
         # Tensor product of two-point Gauss-Legendre on the unit pixel.

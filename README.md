@@ -139,9 +139,18 @@ by the volume alone, and the occluded depth moment. These quantities
 are independent of lamp power and can be reused for a change of colour
 or intensity. The solid test filters visibility using the local tangent
 plane. Tune `lift` and `bias` in world units and check narrow contacts
-at grazing angles. Large values detach shadows. The deep map assumes
-a piecewise linear cumulative transmittance, so increase `slices` if
-overlapping transparent layers are close together.
+at grazing angles. Large values detach shadows. The default deep map
+interpolates cumulative transmittance linearly.
+
+For filaments much narrower than a light pixel, construct
+`Medium(x, q, s, o, pixel_variance=eps)`. Use the same added covariance
+(in square pixels) as the classic Gaussian rasterizer. The filter preserves
+the projected integral of each footprint, interpolates optical depth
+along individual rays, then averages transmitted power between rays.
+Pass zero if the rasterizer already conserves these footprints. Keep the
+same settings during inversion and playback. This option leaves camera
+coverage and opaque blocker tests unchanged. Compare several values of
+`slices` to resolve nearby layers.
 
 ## Reconstructing opaque surface detail
 
@@ -207,6 +216,10 @@ color, alpha = filter_.integrate(
   The optional aperture pass integrates the selected chart at four
   offset rays where all five rays agree on its coverage. It costs four
   additional raster passes and can soften small occlusion transitions.
+- Supply consistently oriented outward normals. The aperture estimates
+  depth spread from front and grazing receivers so a faint exit-surface
+  tail cannot activate the filter across a flat area. Coverage and normal
+  coherence still use all observations.
 - Use the same sampling model in fitting and playback. Inspect moving
   views, including grazing angles. Old colours may already compensate for
   the previous directional offset.

@@ -145,3 +145,46 @@ def test_invalid_inputs():
         ap.integrate(f, draw, *data[:-1], data[-1].long())
     with pytest.raises(ValueError, match="raster shape"):
         ap.integrate(f, lambda v, k: (draw(v, k)[0][:-1], None), *data)
+
+
+def test_remote_reverse_face_cannot_activate_depth_gate():
+    aperture, draw, data, _ = case(flat=True)
+    x, normal, scales, view, lens = data
+    x[1, 2] = 1000.0
+    normal[1, 2] = 1.0
+    features = torch.eye(6, dtype=x.dtype)
+
+    def faint_tail(values, k):
+        if torch.equal(k, lens):
+            weights = values.new_tensor([0.9995, 0.0002, 0.0001, 0.0002, 0.0, 0.0])
+            image = (weights[:, None] * values).sum(0)
+            return image.expand(4, 5, -1), weights.sum().expand(4, 5)
+        return draw(values, k)
+
+    def run():
+        return aperture.integrate(
+            features,
+            faint_tail,
+            x,
+            normal,
+            scales,
+            view,
+            lens,
+            channels=6,
+            return_weight=True,
+        )
+
+    target, alpha = aperture.plan.integrate(
+        features, lambda f: faint_tail(f, lens), channels=6
+    )
+    result, coverage, gate = run()
+    assert not gate.any()
+    torch.testing.assert_close(target, result, rtol=0, atol=0)
+    torch.testing.assert_close(alpha, coverage, rtol=0, atol=0)
+
+    # A true second facing fold still triggers finite sensor integration.
+    normal[1, 2] = -1.0
+    result, coverage, gate = run()
+    assert (gate == 1).all()
+    torch.testing.assert_close(result.sum(-1), coverage)
+    assert (result[..., 4] > 0).all()
