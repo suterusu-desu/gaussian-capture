@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from .bundle import validate_bundle, write_bundle
+from .orbits import WORLD_UP, labels, unit_up
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
@@ -116,7 +117,22 @@ def _load_scene_npz(path: Path, expected_views: int) -> dict[str, np.ndarray]:
             raise ValueError(f"{path} must contain 'W', 'K', 'p' (or 'xyz'), and 'rgb'")
         pts = np.asarray(data[pts_key], dtype=np.float32)
         rgb = np.asarray(data["rgb"], dtype=np.uint8)
-        extras = {key: data[key] for key in ("names", "train", "val", "take_ids") if key in data}
+        extras = {
+            key: data[key]
+            for key in (
+                "names",
+                "train",
+                "val",
+                "take_ids",
+                "take_names",
+                "world_up",
+                "resolution",
+                "pixels_per_unit",
+                "seed_radius",
+                "focal_locked",
+            )
+            if key in data
+        }
     if K.shape == (3, 3):
         K = np.tile(K[None], (expected_views, 1, 1))
     if W.shape != (expected_views, 4, 4) or K.shape != (expected_views, 3, 3):
@@ -142,11 +158,115 @@ def _write_png_sequence(frames: np.ndarray, directory: Path) -> list[Path]:
     return paths
 
 
+def _load_clips(sources, extra_orbits):
+    clips = {}
+    if isinstance(sources, dict):
+        for name, frames in sources.items():
+            if str(name) in clips or not str(name).strip():
+                raise ValueError("Expected distinct nonempty clip names")
+            clips[str(name)] = np.asarray(frames)
+        sources = ()
+    for item in (*sources, *extra_orbits):
+        path = Path(item)
+        key = path.stem
+        suffix = 1
+        while key in clips:
+            suffix += 1
+            key = f"{path.stem}_{suffix}"
+        clips[key] = load_frames(path)
+    if not clips:
+        raise ValueError(
+            "Provide at least one clip, image directory, or .npy frame stack"
+        )
+    if any(
+        frames.ndim != 4
+        or frames.shape[-1] != 3
+        or frames.dtype != np.uint8
+        or min(frames.shape) < 1
+        for frames in clips.values()
+    ):
+        raise ValueError("Expected nonempty RGB uint8 (N, H, W, 3) clips")
+    shapes = {arr.shape[1:] for arr in clips.values()}
+    if len(shapes) != 1:
+        raise ValueError(
+            f"All clips must share the same (H, W, 3) frame shape, got {sorted(shapes)}"
+        )
+    return clips
+
+
+def _register(
+    clips, *, device, focal, stride, up, fixed_focals, pixels_per_unit, seed_radius
+):
+    from . import dense_register
+
+    if pixels_per_unit is None:
+        pixels_per_unit = dense_register.REFERENCE_PIXELS_PER_UNIT
+    if seed_radius is None:
+        seed_radius = dense_register.DEFAULT_SEED_RADIUS
+    if (
+        not np.isfinite(pixels_per_unit)
+        or pixels_per_unit <= 0
+        or not np.isfinite(seed_radius)
+        or seed_radius < 0
+    ):
+        raise ValueError(
+            "Expected positive reference pixels per unit and nonnegative seed radius"
+        )
+    views, grid = dense_register.register(
+        clips, device=device, focal=focal, stride=stride, fixed_focals=fixed_focals
+    )
+    names = [
+        [f"{name}_{i:04d}" for i in range(len(arr))] for name, arr in clips.items()
+    ]
+    scene, _ = dense_register.tables(
+        views,
+        grid,
+        names,
+        up=unit_up(WORLD_UP if up is None else up),
+        pixels_per_unit=pixels_per_unit,
+        seed_radius=seed_radius,
+    )
+    scene["focal_locked"] = fixed_focals is not None
+    return scene
+
+
+def register_orbits(
+    sources: Sequence[str | Path] | dict[str, np.ndarray],
+    *,
+    extra_orbits: Sequence[str | Path] = (),
+    world_up=None,
+    focal: float = 2200.0,
+    fixed_focals: Sequence[float] | None = None,
+    pixels_per_unit: float | None = None,
+    seed_radius: float | None = None,
+    stride: int = 10,
+    device: str = "cuda",
+) -> dict[str, np.ndarray]:
+    """Calibrate multiple paths into a common scene without training a splat field.
+
+    Cameras follow the supplied clip order even when the solver joins the paths
+    in a different order. The first path defines the reference frame.
+    """
+    clips = _load_clips(sources, extra_orbits)
+    return _register(
+        clips,
+        device=device,
+        focal=focal,
+        stride=stride,
+        up=world_up,
+        fixed_focals=fixed_focals,
+        pixels_per_unit=pixels_per_unit,
+        seed_radius=seed_radius,
+    )
+
+
 def reconstruct_bundle(
     sources: Sequence[str | Path] | dict[str, np.ndarray],
     out_dir: str | Path,
     *,
     scene_npz: str | Path | None = None,
+    extra_orbits: Sequence[str | Path] = (),
+    world_up=None,
     mattes: str | Path | np.ndarray | None = None,
     hull: bool = False,
     closed: bool = False,
@@ -155,6 +275,7 @@ def reconstruct_bundle(
     max_radius: float | None = 225.0,
     growth_steps: int = 4290,
     crossing: float | None = None,
+    elevation: float = 0.0,
     directional: bool = False,
     view_ratio: float = 1.0,
     epochs: int = 10,
@@ -165,6 +286,9 @@ def reconstruct_bundle(
     holdout: Sequence[int] | None = None,
     holdout_every: int = 12,
     focal: float = 2200.0,
+    fixed_focals: Sequence[float] | None = None,
+    pixels_per_unit: float | None = None,
+    seed_radius: float | None = None,
     stride: int = 10,
     device: str = "cuda",
     seed: int = 57,
@@ -181,40 +305,44 @@ def reconstruct_bundle(
     closed objects (disables the open-neck visual-hull cut) and `max_radius=None` to
     remove the default 225 mm bust radial bound.
     """
-    if isinstance(sources, dict):
-        clips = {str(k): np.asarray(v, dtype=np.uint8) for k, v in sources.items()}
-    else:
-        src_list = list(sources)
-        if not src_list:
-            raise ValueError("Provide at least one clip, image directory, or .npy frame stack")
-        clips = {}
-        for idx, item in enumerate(src_list):
-            p = Path(item)
-            key = p.stem if p.stem not in clips else f"{p.stem}_{idx}"
-            clips[key] = load_frames(p)
-
-    shapes = {arr.shape[1:] for arr in clips.values()}
-    if len(shapes) != 1:
-        raise ValueError(f"All clips must share the same (H, W, 3) frame shape, got {sorted(shapes)}")
+    clips = _load_clips(sources, extra_orbits)
     images_u8 = np.concatenate(list(clips.values()), axis=0)
     n_views, height, width, _ = images_u8.shape
-    take_labels = np.concatenate([np.full(len(arr), name) for name, arr in clips.items()])
+    take_labels = np.repeat(
+        np.arange(len(clips)), [len(frames) for frames in clips.values()]
+    )
+    take_names = list(clips)
 
     if scene_npz is not None:
+        if any(v is not None for v in (fixed_focals, pixels_per_unit, seed_radius)):
+            raise ValueError(
+                "A calibrated scene already provides the lens, scale and seed points"
+            )
         scene = _load_scene_npz(Path(scene_npz), n_views)
     else:
-        from . import dense_register
-
-        views, grid = dense_register.register(
-            clips, device=device, focal=focal, stride=stride
+        scene = _register(
+            clips,
+            device=device,
+            focal=focal,
+            stride=stride,
+            up=world_up,
+            fixed_focals=fixed_focals,
+            pixels_per_unit=pixels_per_unit,
+            seed_radius=seed_radius,
         )
-        names = [[f"{name}_{i:04d}" for i in range(len(arr))] for name, arr in clips.items()]
-        scene, _ = dense_register.tables(views, grid, names)
-
+    if "resolution" in scene and not np.array_equal(
+        scene["resolution"], [width, height]
+    ):
+        raise ValueError("Scene resolution does not match the clips")
+    up = unit_up(scene.get("world_up", WORLD_UP) if world_up is None else world_up)
     if "take_ids" in scene:
-        take_labels = np.asarray(scene["take_ids"])
-        if take_labels.shape != (n_views,):
-            raise ValueError("Scene take_ids must have one entry per camera")
+        take_labels = labels(scene["take_ids"], n_views)
+        take_names = scene.get("take_names")
+    elif metadata and "take_ids" in metadata:
+        take_labels = labels(metadata["take_ids"], n_views)
+        take_names = None
+    if take_names is not None:
+        take_names = list(take_names)
     if "val" in scene:
         if holdout is not None and set(holdout) != set(scene["val"]):
             raise ValueError("Cannot override the calibrated scene's held views")
@@ -227,6 +355,8 @@ def reconstruct_bundle(
 
     if "train" in scene and sorted(scene["train"].tolist()) != splits["train"]:
         raise ValueError("Scene train and validation indices do not partition the capture")
+    if not 0 <= elevation <= 1:
+        raise ValueError("Expected elevation weight in [0, 1]")
     if growth_steps < 0 or not 0 < view_ratio <= 1 or (crossing is not None and not 0 <= crossing < 1):
         raise ValueError("Invalid growth budget, view ratio or crossing weight")
     if view_ratio < 1 and sh_epochs < 2:
@@ -282,8 +412,13 @@ def reconstruct_bundle(
 
         trainer = train_freespace_3dgs
         options.update(
-            growth_steps=growth_steps, crossing=crossing, directional=directional,
-            takes=take_labels, room=room,
+            growth_steps=growth_steps,
+            crossing=crossing,
+            directional=directional,
+            takes=take_labels,
+            room=room,
+            elevation=elevation,
+            up=up,
         )
     cloud = trainer(
         W,
@@ -311,7 +446,11 @@ def reconstruct_bundle(
 
             sh_upgrader = upgrade_freespace_sh3
             sh_options.update(
-                takes=take_labels, crossing=crossing, refinement=Refinement(view_ratio=view_ratio)
+                takes=take_labels,
+                crossing=crossing,
+                elevation=elevation,
+                up=up,
+                refinement=Refinement(view_ratio=view_ratio),
             )
         target_u8 = matte_arr if (matte_arr is not None and matte_arr.ndim == 4) else images_u8
         cloud = sh_upgrader(
@@ -341,12 +480,14 @@ def reconstruct_bundle(
         "closed_subject": bool(closed),
         "hull_carved": bool(hull),
         "max_radius_mm": max_radius,
-        "take_ids": np.unique(take_labels, return_inverse=True)[1].tolist(),
         "growth_steps": options.get("growth_steps"),
         "crossing": crossing,
         "directional": directional,
         "view_ratio": view_ratio,
     }
+    for key in ("pixels_per_unit", "seed_radius", "focal_locked"):
+        if key in scene:
+            meta[key] = np.asarray(scene[key]).item()
     if metadata:
         meta.update(metadata)
 
@@ -362,6 +503,10 @@ def reconstruct_bundle(
         matte_paths=matte_paths,
         splits=splits,
         metadata=meta,
+        take_ids=take_labels,
+        take_names=take_names,
+        world_up=up,
+        elevation_weight=elevation,
         export_ply=export_ply,
     )
     issues = validate_bundle(bundle_path)

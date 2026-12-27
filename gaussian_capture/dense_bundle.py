@@ -9,6 +9,7 @@ Implemented from the published equations of DMap (arXiv:2612.35478).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 
 import torch
@@ -261,13 +262,30 @@ def adjust(
     tolerance=1.0e-6,
     fixed_focal=False,
     batch=24,
+    log_focal_prior=None,
 ):
-    """Levenberg-Marquardt on all cameras, lenses and depths. Returns the cost of every accepted step."""
+    """Levenberg-Marquardt on cameras, lenses and depths.
+
+    An optional (mean, standard deviation) prior in log pixels stabilizes
+    weak perspective on short paths. Costs include this term when supplied.
+    """
+    if log_focal_prior is not None:
+        mean, sigma = log_focal_prior
+        if fixed_focal or not math.isfinite(mean) or not 0 < sigma < math.inf:
+            raise ValueError(
+                "A log-focal prior requires free lenses and positive spread"
+            )
+        precision = 1.0 / sigma**2
     history, pivot = [], middle(grid)
     while len(history) <= iterations and damping < 1.0e8:
         system, gradient, free, kept, value = reduce(
             grid, damping, pivot, scale=scale, batch=batch, fixed_focal=fixed_focal
         )
+        if log_focal_prior is not None:
+            offset = grid.log_focal - mean
+            system.diagonal()[-len(offset) :] += precision
+            gradient[-len(offset) :] += precision * offset
+            value += precision * float(offset.square().sum())
         history = history or [value]
         ids = torch.nonzero(free)[:, 0]
         factor, bad = torch.linalg.cholesky_ex(system[ids[:, None], ids])
@@ -298,6 +316,8 @@ def adjust(
         )
         trial = replace(grid, pose=pose, log_focal=lens, inverse=inverse)
         reached = cost(trial, scale, batch)
+        if log_focal_prior is not None:
+            reached += precision * float((trial.log_focal - mean).square().sum())
         if not reached < value:
             damping *= 8.0
             if damping > 1.0e6:

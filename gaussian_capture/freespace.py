@@ -27,6 +27,7 @@ from .losses import (
     over_backdrop,
     random_backdrop,
 )
+from .orbits import WORLD_UP
 from .raster import C0, T, ensure_gsplat
 from .sampling import angular_weights, draw_epoch
 
@@ -117,6 +118,8 @@ def train_freespace_3dgs(
     growth_steps: int = 0,
     takes: np.ndarray | None = None,
     crossing: float | None = None,
+    elevation: float = 0.0,
+    up=WORLD_UP,
     directional: bool = False,
 ) -> dict[str, np.ndarray]:
     """Optimize a free-space multiview 3DGS field directly in capture-space millimeters.
@@ -133,7 +136,16 @@ def train_freespace_3dgs(
 
     train_ids = [i for i in range(len(W_np)) if i not in holdout]
     labels = np.zeros(len(W_np), dtype=int) if takes is None else np.asarray(takes)
-    weights = None if crossing is None else angular_weights(W_np, train_ids, labels, crossing=crossing)
+    weights = None
+    if crossing is not None or elevation != 0:
+        weights = angular_weights(
+            W_np,
+            train_ids,
+            labels,
+            crossing=0.0 if crossing is None else crossing,
+            elevation=elevation,
+            up=up,
+        )
     if growth_steps < 0 or (growth_steps and init_cloud is not None):
         raise ValueError("Use a nonnegative growth budget or an existing initial cloud")
     if growth_steps:
@@ -252,6 +264,8 @@ def upgrade_freespace_sh3(
     refinement: Refinement = PLAIN,
     takes: np.ndarray | None = None,
     crossing: float | None = None,
+    elevation: float = 0.0,
+    up=WORLD_UP,
 ) -> dict[str, np.ndarray]:
     """Refine a free-space 3DGS field with degree-3 spherical harmonics against matted multiview photos.
 
@@ -292,7 +306,16 @@ def upgrade_freespace_sh3(
     schedule = [1.0, 0.93, 0.80, 0.63, 0.50, 0.34, 0.22, 0.13, 0.085, 0.05]
     train_ids = [i for i in range(len(W)) if i not in holdout]
     labels = np.zeros(len(W_np), dtype=int) if takes is None else np.asarray(takes)
-    weights = None if crossing is None else angular_weights(W_np, train_ids, labels, crossing=crossing)
+    weights = None
+    if crossing is not None or elevation != 0:
+        weights = angular_weights(
+            W_np,
+            train_ids,
+            labels,
+            crossing=0.0 if crossing is None else crossing,
+            elevation=elevation,
+            up=up,
+        )
     res = (int(rgba_u8.shape[2]), int(rgba_u8.shape[1]))
     pair = PhotographicBacking(original_u8, rgba_u8.shape, train_ids, dev) if original_u8 is not None else None
     if refinement.backdrop and pair is None:

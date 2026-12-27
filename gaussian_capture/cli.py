@@ -17,6 +17,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Subject-agnostic calibrated multiview 3DGS capture and splat-bundle tools.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("olat", help="Calibrate and invert a moving-light observation")
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "olat":
+        from .relight.olat_cli import main as olat_main
+
+        return olat_main(arguments[1:])
 
     p_val = sub.add_parser("validate", help="Validate a splat-bundle directory")
     p_val.add_argument("bundle", type=Path)
@@ -88,11 +94,20 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Tomographic error budget, before a paired pass",
     )
-    p_pol.add_argument("--crossing", type=float, default=0.0)
+    p_pol.add_argument("--crossing", type=float)
+    p_pol.add_argument("--elevation-weight", type=float)
     p_pol.add_argument("--view-ratio", type=float, default=1.0)
     p_pol.add_argument("--seed", type=int, default=101)
     p_pol.add_argument("--device", default="cuda")
     p_pol.add_argument("--no-ply", action="store_true")
+
+    p_reg = sub.add_parser(
+        "register", help="Calibrate one or more paths and save a scene"
+    )
+    p_reg.add_argument("sources", nargs="+", type=Path)
+    p_reg.add_argument("--out", required=True, type=Path)
+    p_reg.add_argument("--focal", type=float, default=2200.0)
+    p_reg.add_argument("--device", default="cuda")
 
     p_rec = sub.add_parser(
         "reconstruct",
@@ -214,7 +229,153 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip writing splat.ply alongside splat.npz",
     )
 
-    args = parser.parse_args(argv)
+    for command in (p_reg, p_rec):
+        command.add_argument(
+            "--extra-orbits",
+            action="extend",
+            nargs="+",
+            type=Path,
+            default=[],
+            help="Additional orbit or sweep sources, appended in order",
+        )
+        command.add_argument(
+            "--world-up",
+            type=float,
+            nargs=3,
+            help="World vertical in calibrated coordinates",
+        )
+        command.add_argument(
+            "--stride", type=int, default=10, help="Dense pixel-grid spacing"
+        )
+        command.add_argument(
+            "--pixels-per-unit",
+            type=float,
+            help="Reference path image scale in pixels per scene unit at the subject center",
+        )
+        command.add_argument(
+            "--seed-radius",
+            type=float,
+            help="Bound dense seed distance to the subject center in scene units (zero disables)",
+        )
+        command.add_argument(
+            "--fixed-focals",
+            type=float,
+            nargs="+",
+            metavar="PX",
+            help="Lock one known focal length in pixels per path, in source order",
+        )
+    p_rec.add_argument(
+        "--elevation-weight",
+        type=float,
+        default=0.0,
+        help="Extra weight on underrepresented elevations [0, 1]",
+    )
+
+    p_audit = sub.add_parser(
+        "audit", help="Check calibrated angular coverage and occlusion"
+    )
+    p_audit.add_argument("source", type=Path, help="Bundle directory or scene .npz")
+    p_audit.add_argument(
+        "--surface",
+        type=Path,
+        help="Registered surface .npz (vertices, triangles, optional region masks)",
+    )
+    p_audit.add_argument("--resolution", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
+    p_audit.add_argument("--out", type=Path, required=True, help="New coverage .npz")
+    p_audit.add_argument("--json", type=Path, help="Also write a JSON summary")
+    p_audit.add_argument("--split", choices=("train", "all"), default="train")
+    p_audit.add_argument("--world-up", type=float, nargs=3)
+    p_audit.add_argument(
+        "--max-incidence",
+        type=float,
+        default=80.0,
+        help="Surface incidence limit in degrees",
+    )
+    p_audit.add_argument(
+        "--min-parallax",
+        type=float,
+        default=10.0,
+        help="Minimum useful acute angle in degrees",
+    )
+    p_audit.add_argument(
+        "--min-elevation",
+        type=float,
+        default=12.0,
+        help="Minimum elevation span in degrees",
+    )
+    p_audit.add_argument(
+        "--min-azimuth",
+        type=float,
+        default=30.0,
+        help="Minimum azimuth span in each tilted band",
+    )
+    p_audit.add_argument(
+        "--max-samples",
+        type=int,
+        default=8192,
+        help="Maximum sampled centers without a surface",
+    )
+    p_audit.add_argument(
+        "--backend", choices=("auto", "numpy", "embree"), default="auto"
+    )
+    args = parser.parse_args(arguments)
+    if args.cmd == "audit":
+        from .coverage import audit_path
+
+        if args.out.suffix.lower() != ".npz" or args.out.exists():
+            parser.error("Choose a new .npz output path")
+        if args.json is not None and (
+            args.json.suffix.lower() != ".json" or args.json.exists()
+        ):
+            parser.error("Choose a new .json summary path")
+        result = audit_path(
+            args.source,
+            args.surface,
+            resolution=args.resolution,
+            split=args.split,
+            up=args.world_up,
+            max_incidence=args.max_incidence,
+            min_parallax=args.min_parallax,
+            min_elevation=args.min_elevation,
+            min_azimuth=args.min_azimuth,
+            backend=args.backend,
+            max_samples=args.max_samples,
+        )
+        summary = json.dumps(result.summary, indent=2, allow_nan=False)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        if args.json is not None:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+        result.save(args.out)
+        if args.json is not None:
+            with args.json.open("x", encoding="utf8") as stream:
+                stream.write(summary + "\n")
+        print(summary)
+        return 0
+    if args.cmd == "register":
+        import numpy as np
+
+        from .reconstruct import register_orbits
+
+        if args.out.suffix.lower() != ".npz" or args.out.exists():
+            parser.error("Use a new .npz path for the calibrated scene")
+        scene = register_orbits(
+            args.sources,
+            extra_orbits=args.extra_orbits,
+            world_up=args.world_up,
+            pixels_per_unit=args.pixels_per_unit,
+            seed_radius=args.seed_radius,
+            fixed_focals=args.fixed_focals,
+            focal=args.focal,
+            stride=args.stride,
+            device=args.device,
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("xb") as stream:
+            np.savez_compressed(stream, **scene)
+        print(
+            f"Registered {len(scene['W'])} cameras from {len(scene['take_names'])} takes"
+        )
+        return 0
     if args.cmd == "refine":
         from .refine import refine_bundle
 
@@ -230,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
             extra=args.extra,
             error_budget=args.error_budget,
             crossing=args.crossing,
+            elevation=args.elevation_weight,
             view_ratio=args.view_ratio,
             seed=args.seed,
             device=args.device,
@@ -308,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
             args.sources,
             args.out,
             scene_npz=args.scene,
+            extra_orbits=args.extra_orbits,
+            world_up=args.world_up,
+            elevation=args.elevation_weight,
+            stride=args.stride,
             mattes=args.mattes,
             hull=args.hull,
             closed=args.closed,
@@ -324,6 +490,9 @@ def main(argv: list[str] | None = None) -> int:
             bg_value=args.bg,
             error_budget=args.error_budget,
             holdout_every=args.holdout_every,
+            pixels_per_unit=args.pixels_per_unit,
+            seed_radius=args.seed_radius,
+            fixed_focals=args.fixed_focals,
             focal=args.focal,
             device=args.device,
             save_frames=args.save_frames,

@@ -2,13 +2,15 @@
 
 Calibrated multi-view 3D Gaussian Splatting capture, camera registration, visual-hull carving, EViL splat reconstruction, and `splat-bundle` export.
 
+Use [multiple orbits and coverage diagnostics](docs/ORBITS.md) for bright captures. Use [single-lamp photometric calibration](docs/OLAT.md) for separate moving-light sweeps against a known surface.
+
 `gaussian-capture` is the subject-agnostic capture layer at the root of the modular character stack — zero GNM, zero Blender, and zero anatomical assumptions:
 
 ```text
 gaussian-capture    ──►  splat-bundle (cameras + frames + 3DGS cloud)
                                 │
                                 ▼
-gaussian-gnm-fit    ──►  shaped GNM v4 mesh + unbroken rig + lookdev (.head, planned .body)
+gaussian-gnm-fit    ──►  shaped GNM v4 mesh + unbroken rig + lookdev (.head and .body)
                          ├──► gaussian-head-actor  (constrained, relightable 3DGS head actor)
                          └──► gaussian-hair-groom  (head-agnostic 3DGS-to-strands hair groom)
 ```

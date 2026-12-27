@@ -423,3 +423,145 @@ def test_two_clips_register_in_one_frame(backbone):
     )
     ratio = grid.log_focal.exp() / eye(grid.pose).norm(dim=1)[[0, 26]]
     assert ratio.isfinite().all()
+
+
+def test_parallel_tilted_paths_recover_without_a_meridian_and_rescale():
+    from gaussian_capture.dense_register import tables
+
+    angles = (
+        np.linspace(-27, 27, 19),
+        np.linspace(25, -25, 17),
+        np.linspace(-23, 25, 18),
+    )
+    lengths = [1000.0, 965.0, 1025.0]
+    pose = [
+        _orbit(np.deg2rad(a), np.deg2rad(b), 1400.0)
+        for a, b in zip(angles, (0.0, 30.0, -30.0), strict=True)
+    ]
+    clips = {
+        name: np.stack([_photo(W, lens)[0] for W in rows])
+        for name, rows, lens in zip(
+            ("turn", "below", "above"), pose, lengths, strict=True
+        )
+    }
+    views, grid = register(
+        clips, device="cpu", fixed_focals=lengths, stride=7, verbose=False
+    )
+    truth = torch.cat(pose)[:, 2, :3]
+    found = grid.pose[:, 2, :3]
+    angle = torch.rad2deg((truth @ truth.T).clamp(-1, 1).acos())
+    estimate = torch.rad2deg((found @ found.T).clamp(-1, 1).acos())
+    assert (angle - estimate).abs().quantile(0.95) < 1.5
+    assert (angle - estimate).abs().max() < 2.0
+    names = [
+        [f"{name}-{i}" for i in range(len(frames))] for name, frames in clips.items()
+    ]
+    scene, sweeps = tables(views, grid, names, pixels_per_unit=1.0, seed_radius=0.0)
+    large, _ = tables(views, grid, names, pixels_per_unit=0.1, seed_radius=0.0)
+    assert sweeps == {}
+    assert scene["take_names"].tolist() == list(clips)
+    np.testing.assert_array_equal(scene["take_ids"], np.repeat([0, 1, 2], views.count))
+    np.testing.assert_allclose(scene["K"][:, 0, 0], np.repeat(lengths, views.count))
+    np.testing.assert_allclose(large["W"][:, :3, :3], scene["W"][:, :3, :3])
+    np.testing.assert_allclose(
+        large["W"][:, :3, 3], 10.0 * scene["W"][:, :3, 3], rtol=2e-6
+    )
+    np.testing.assert_allclose(large["p"], 10.0 * scene["p"], rtol=2e-6)
+    measured = [np.median(scene["elevation"][scene["take_ids"] == i]) for i in range(3)]
+    np.testing.assert_allclose(measured, [0.0, -30.0, 30.0], atol=1.5)
+    with pytest.raises(ValueError, match="seed points"):
+        tables(views, grid, names, pixels_per_unit=0.1, seed_radius=0.01)
+
+
+def test_join_order_can_use_a_bridge_and_fails_closed(monkeypatch):
+    from types import SimpleNamespace
+
+    from gaussian_capture import dense_register as dr
+
+    views = SimpleNamespace(names=["reference", "remote", "middle"])
+    joined = []
+
+    def proposal(views, grid, moving, anchor, **options):
+        return SimpleNamespace(moving=moving, anchor=anchor, quality=1.0 / moving)
+
+    def join(views, grid, clip, *, proposal):
+        if (proposal.anchor, clip) == (0, 1):
+            raise dr._NoOverlap()
+        joined.append((proposal.anchor, clip))
+        return {}
+
+    monkeypatch.setattr(dr, "_proposal", proposal)
+    monkeypatch.setattr(dr, "join", join)
+    dr._join_paths(views, None, lambda *args: None)
+    assert joined == [(0, 2), (2, 1)]
+    views.names.pop()
+    with pytest.raises(ValueError, match="remote"):
+        dr._join_paths(views, None, lambda *args: None)
+
+
+def test_cross_take_neighbors_share_budget_and_require_a_connected_solution():
+    from types import SimpleNamespace
+
+    from gaussian_capture.dense_register import _require_connected, neighbors
+
+    pose = _orbit(np.zeros(15), np.deg2rad([0.0] + [1.0] * 11 + [29.0, -30.0, 70.0]))
+    clip = torch.tensor([0] + [1] * 11 + [2, 3, 4])
+    grid = SimpleNamespace(
+        pose=pose,
+        clip=clip,
+        points=lambda: torch.zeros((15, 1, 3), dtype=torch.float64),
+        target=torch.arange(15)[:, None],
+        root=torch.ones(15, 1, 4, 2, 2),
+    )
+    views = SimpleNamespace(
+        clip=clip, valid=torch.ones((15, 1), dtype=torch.bool), names=list("abcde")
+    )
+    i, j = neighbors(views, grid, count=4)
+    assert set(clip[j[i == 0]].tolist()) == {1, 2, 3}
+    with pytest.raises(ValueError, match="cross-path"):
+        _require_connected(views, grid)
+    grid.target[0] = 1
+    grid.target[1] = 0
+    for row in (12, 13, 14):
+        grid.target[row] = row - 10
+        grid.target[row - 10] = row
+    _require_connected(views, grid)
+
+
+def test_invalid_registration_options_stop_before_matching():
+    from gaussian_capture import register_orbits
+
+    images = np.zeros((5, 32, 32, 3), dtype=np.uint8)
+    for kwargs in (
+        {"pixels_per_unit": 0.0},
+        {"seed_radius": -1.0},
+        {"fixed_focals": [2.0, 3.0]},
+        {"fixed_focals": [np.nan]},
+        {"stride": 0},
+        {"focal": -3.0},
+    ):
+        with pytest.raises(ValueError):
+            register_orbits({"path": images}, device="cpu", **kwargs)
+    with pytest.raises(ValueError, match="margin"):
+        register_orbits({"empty": images}, device="cpu")
+    with pytest.raises(ValueError, match="interior"):
+        register_orbits({"empty": np.full_like(images, 204)}, device="cpu")
+
+
+def test_log_focal_prior_is_part_of_the_accepted_objective():
+    import math
+
+    grid, _ = _grid()
+    center = math.log(1000.0)
+    spread = 0.2
+
+    def objective():
+        return cost(grid) + float(((grid.log_focal - center) / spread).square().sum())
+
+    init = objective()
+    history = adjust(grid, iterations=6, log_focal_prior=(center, spread))
+    assert history[0] == pytest.approx(init)
+    assert history[-1] == pytest.approx(objective())
+    assert history[-1] < history[0]
+    with pytest.raises(ValueError, match="free lenses"):
+        adjust(grid, fixed_focal=True, log_focal_prior=(center, spread))

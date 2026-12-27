@@ -50,13 +50,24 @@ _EXPORTS: dict[str, str] = {
     "T": ".raster",
     "ensure_gsplat": ".raster",
     "project": ".raster",
+    "TriangleRays": ".rays",
+    "Coverage": ".coverage",
+    "audit_cameras": ".coverage",
+    "audit_bundle": ".coverage",
+    "audit_path": ".coverage",
+    "angular_weights": ".sampling",
+    "bundle_weights": ".sampling",
+    "elevations": ".orbits",
+    "orbit_metadata": ".orbits",
     "load_frames": ".reconstruct",
     "load_mattes": ".reconstruct",
     "make_splits": ".reconstruct",
     "reconstruct_bundle": ".reconstruct",
+    "register_orbits": ".reconstruct",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = list(_EXPORTS)
+__all__.sort()
 
 
 def __getattr__(name: str) -> Any:

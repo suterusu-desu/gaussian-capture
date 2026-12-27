@@ -15,14 +15,15 @@ and future `gaussian-body`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .export import cloud_to_gltf_attributes, write_ply
+from .orbits import WORLD_UP, check_orbits, elevations, labels, orbit_metadata, unit_up
 
 BUNDLE_SCHEMA = "gaussian-capture.bundle/1"
 DEFAULT_UNITS = "millimeters"
@@ -48,18 +49,31 @@ class SplatBundle:
 
     @property
     def num_views(self) -> int:
-        return int(len(self.W))
+        return len(self.W)
+
+    @property
+    def take_ids(self) -> np.ndarray:
+        """Per-camera trajectory labels, defaulting to one path for legacy data."""
+        return labels(self.manifest.get("metadata", {}).get("take_ids"), self.num_views)
+
+    @property
+    def world_up(self) -> np.ndarray:
+        return unit_up(self.manifest.get("metadata", {}).get("world_up", WORLD_UP))
+
+    @property
+    def elevation_deg(self) -> np.ndarray:
+        return elevations(self.W, self.world_up)
 
     @property
     def num_splats(self) -> int:
-        return int(len(self.splats["x"]))
+        return len(self.splats["x"])
 
     @property
     def sh_degree(self) -> int:
         if "H" not in self.splats or self.splats["H"] is None:
             return 0
         total = int(self.splats["H"].shape[1]) + 1
-        return int(round(np.sqrt(total))) - 1
+        return round(np.sqrt(total)) - 1
 
     @property
     def ply_path(self) -> Path | None:
@@ -78,7 +92,7 @@ def is_bundle(path: str | Path) -> bool:
         return False
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return False
     return isinstance(data, dict) and data.get("schema") == BUNDLE_SCHEMA
 
@@ -98,6 +112,10 @@ def write_bundle(
     units: str = DEFAULT_UNITS,
     axes: str = DEFAULT_AXES,
     metadata: dict[str, Any] | None = None,
+    take_ids=None,
+    take_names=None,
+    world_up=None,
+    elevation_weight: float | None = None,
     export_ply: bool = True,
 ) -> Path:
     """Write a validated `splat-bundle` directory to `out_dir`."""
@@ -111,6 +129,26 @@ def write_bundle(
     if K_arr.ndim != 3 or K_arr.shape[1:] != (3, 3) or len(K_arr) != len(W_arr):
         raise ValueError(f"Expected K shape ({len(W_arr)}, 3, 3), got {K_arr.shape}")
     res = (int(resolution[0]), int(resolution[1]))
+    meta = dict(metadata or {})
+    if any(v is not None for v in (take_ids, take_names, world_up, elevation_weight)):
+        if (
+            take_ids is not None
+            and "take_ids" in meta
+            and not np.array_equal(take_ids, meta["take_ids"])
+        ):
+            raise ValueError("Conflicting take IDs")
+        meta.update(
+            orbit_metadata(
+                W_arr,
+                take_ids if take_ids is not None else meta.get("take_ids"),
+                names=take_names,
+                up=world_up if world_up is not None else meta.get("world_up", WORLD_UP),
+                elevation=elevation_weight
+                if elevation_weight is not None
+                else meta.get("elevation_weight", 0.0),
+            )
+        )
+    check_orbits(W_arr, meta)
 
     missing = [k for k in REQUIRED_SPLAT_KEYS if k not in splats]
     if missing:
@@ -121,7 +159,7 @@ def write_bundle(
         for k, v in splats.items()
         if v is not None
     }
-    n_splats = int(len(splat_arrays["x"]))
+    n_splats = len(splat_arrays["x"])
     for k, arr in splat_arrays.items():
         if len(arr) != n_splats:
             raise ValueError(f"Splat array '{k}' has length {len(arr)}, expected {n_splats}")
@@ -165,19 +203,19 @@ def write_bundle(
             p = Path(item)
             try:
                 out_list.append(p.resolve().relative_to(root.resolve()).as_posix())
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 out_list.append(p.as_posix())
         return out_list
 
     sh_deg = 0
     if "H" in splat_arrays:
-        sh_deg = int(round(np.sqrt(int(splat_arrays["H"].shape[1]) + 1))) - 1
+        sh_deg = round(np.sqrt(splat_arrays["H"].shape[1] + 1)) - 1
 
     manifest = {
         "schema": BUNDLE_SCHEMA,
         "units": units,
         "axes": axes,
-        "num_views": int(len(W_arr)),
+        "num_views": len(W_arr),
         "resolution": list(res),
         "num_splats": n_splats,
         "sh_degree": sh_deg,
@@ -185,7 +223,7 @@ def write_bundle(
         "frames": _relativize(frame_paths),
         "mattes": _relativize(matte_paths),
         "splits": dict(splits or {}),
-        "metadata": dict(metadata or {}),
+        "metadata": meta,
     }
     (root / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=False) + "\n",
@@ -205,8 +243,10 @@ def validate_bundle(path: str | Path) -> list[str]:
         return ["missing manifest.json"]
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         return [f"invalid manifest.json: {exc}"]
+    if not isinstance(manifest, dict):
+        return ["invalid manifest.json object"]
     if manifest.get("schema") != BUNDLE_SCHEMA:
         issues.append(f"unsupported schema: {manifest.get('schema')!r}")
     files = manifest.get("files", {})
@@ -228,6 +268,10 @@ def validate_bundle(path: str | Path) -> list[str]:
             issues.append("resolution mismatch between manifest and cameras.npz")
         if not (np.isfinite(W).all() and np.isfinite(K).all()):
             issues.append("non-finite camera matrices")
+        try:
+            check_orbits(W, manifest.get("metadata", {}))
+        except (ValueError, TypeError, OverflowError) as exc:
+            issues.append(f"invalid orbit metadata: {exc}")
     with np.load(root / files["splat_npz"]) as sp:
         for req in REQUIRED_SPLAT_KEYS:
             if req not in sp:

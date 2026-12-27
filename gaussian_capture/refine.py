@@ -24,7 +24,7 @@ from .error_volume import ErrorGuide, ErrorVolume, relocate_splats
 from .freespace import _draw_freespace
 from .geometry import quat_to_rotmat
 from .losses import at_rate, hold_views, make_optimizer, sobel_edge_loss, ssim_map
-from .sampling import angular_weights, draw_epoch
+from .sampling import bundle_weights, draw_epoch
 from .transmission import constrain
 from .visibility import fingerprint, observation_ids
 
@@ -260,7 +260,8 @@ def refine_cloud(
     epochs=12,
     extra=0,
     error_budget=0,
-    crossing=0.0,
+    crossing=None,
+    elevation=None,
     view_ratio=1.0,
     strength=1.0,
     transmission=False,
@@ -301,10 +302,8 @@ def refine_cloud(
         raise ValueError("Expected RGB background in [0,1]")
     ids = observation_ids(b)
     meta = b.manifest.get("metadata", {})
-    _, labels = np.unique(
-        meta.get("take_ids", np.zeros(b.num_views)), return_inverse=True
-    )
-    coverage = angular_weights(b.W, ids, labels, crossing=crossing)
+    _, labels = np.unique(b.take_ids, return_inverse=True)
+    coverage = bundle_weights(b, ids, crossing=crossing, elevation=elevation)
     pixel, depth = pixel_scale(b)
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
@@ -477,6 +476,10 @@ def refine_bundle(source, targets, out, *, photos=None, export_ply=True, **kwarg
     stage = {key: v for key, v in kwargs.items() if key != "device"}
     stage.update(geometry=fingerprint(b), paired=photos is not None)
     meta["refinements"] = [*meta.get("refinements", []), stage]
+    if kwargs.get("elevation") is not None:
+        meta["elevation_weight"] = kwargs["elevation"]
+    if kwargs.get("crossing") is not None:
+        meta["crossing"] = kwargs["crossing"]
     dest = write_bundle(
         out,
         W=b.W,

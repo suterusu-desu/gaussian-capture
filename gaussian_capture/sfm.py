@@ -147,6 +147,25 @@ def reconstruct(out: Path, k: int, workers: int):
         print("held sweep", k, "registered", model.num_reg_images(), "focal", table["K"][0, 0], flush=True)
 
 
+def neutral_clips(neutral, names, take_ids=None):
+    """Recover ragged trajectories in encounter order, including old named meridians."""
+    from .orbits import labels
+
+    if len(neutral) != len(names) or not len(neutral):
+        raise ValueError("Expected a frame name for each neutral view")
+    if take_ids is None:
+        # Historical tables had an unnamed path followed by vNNNN images.
+        take_ids = [int(name.startswith("v") and name[1:2].isdigit()) for name in names]
+    take = labels(take_ids, len(neutral))
+    clips, paths = {}, []
+    for i, key in enumerate(dict.fromkeys(take.tolist())):
+        ids = np.flatnonzero(take == key)
+        index = slice(ids[0], ids[-1] + 1) if ids[-1] - ids[0] + 1 == len(ids) else ids
+        clips[f"neutral-{i}"] = neutral[index]
+        paths.append([names[j] for j in ids])
+    return clips, paths
+
+
 def reconstruct_dense(out: Path, device="cuda", features=False):
     """Write the same camera tables as `reconstruct`, all of them in one common frame.
 
@@ -158,11 +177,10 @@ def reconstruct_dense(out: Path, device="cuda", features=False):
 
     with np.load(out / "scene.npz", allow_pickle=False) as scene:
         names = [str(name) for name in scene["names"]]
+        take_ids = scene.get("take_ids")
     neutral = np.load(out / "neutral.npy", "r", allow_pickle=False)
-    split = sum(not name.startswith("v") for name in names)
-    if len(names) != len(neutral) or not 0 < split < len(names):
-        raise ValueError("Expected a level and a vertical orbit in scene.npz")
-    clips, rows = {"level": neutral[:split], "vertical": neutral[split:]}, {}
+    clips, paths = neutral_clips(neutral, names, take_ids)
+    rows = {}
     for k in range(1, 4):
         clips[str(k)] = np.load(out / f"raw{k}.npy", "r", allow_pickle=False)
         with np.load(out / f"tracked{k}.npz", allow_pickle=False) as obs:
@@ -170,7 +188,7 @@ def reconstruct_dense(out: Path, device="cuda", features=False):
         if len(rows[k]) != len(clips[str(k)]):
             raise ValueError("Inconsistent held capture sampling")
     views, grid = register(clips, device=device, backbone=load_backbone(device) if features else None)
-    _, sweeps = tables(views, grid, (names[:split], names[split:]))
+    _, sweeps = tables(views, grid, paths)
     for k, f in rows.items():
         table = sweeps[str(k)]
         if table["registered"].sum() < 78:

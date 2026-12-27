@@ -1,4 +1,4 @@
-"""One consistent set of cameras for several turns around the same head, from dense matches.
+"""One consistent set of cameras for multiple paths around a rigid subject.
 
 Each clip starts from a sphere at a guessed distance. Matches between nearby
 frames then settle its cameras, lens and depth together. Clips join through
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -18,6 +19,7 @@ import torch.nn.functional as F
 from .dense_bundle import Grid, adjust, adjust_thinned, exponential, reliability, skew
 from .dense_feature import FeatureMatcher
 from .dense_match import Matcher, subject
+from .orbits import WORLD_UP, elevations, unit_up
 
 STRIDE = 10
 GAPS = (
@@ -27,7 +29,12 @@ GAPS = (
     16,
 )  # without a step of one, odd and even frames could drift apart unnoticed
 RADIUS = 100.0  # of the starting sphere, in the provisional unit
-ACROSS = 0.25  # weight of a match between clips. Separate takes agree to a few pixels, not to a tenth
+REFERENCE_PIXELS_PER_UNIT = 2.23
+DEFAULT_SEED_RADIUS = 249.0
+ACROSS = 0.25  # Initial information root for a pair of separate paths.
+RIGID_ACROSS = (
+    0.5  # Give verified cross-path pixels a quarter of within-path precision.
+)
 
 
 class Views:
@@ -205,26 +212,27 @@ def start_from_sphere(views, edges, focal):
         len(views.clip),
         torch.tensor(views.size[::-1], device=views.device).double() / 2,
     )
+    lens = torch.as_tensor(focal, dtype=torch.float64, device=views.device).expand(
+        len(views.names)
+    )
     pixel, valid = views.pixel.double(), views.valid.double()
     middle = (pixel * valid[..., None]).sum(1) / valid.sum(1)[:, None]
     extent = (valid.sum(1) * views.stride**2 / math.pi).sqrt() + 8
     depth = torch.empty(n, views.width, dtype=torch.float64, device=views.device)
     for c in range(len(views.names)):
         part = views.clip == c
-        distance = focal * RADIUS / extent[part].median()
+        distance = lens[c] * RADIUS / extent[part].median()
         off = (pixel[part] - middle[part][:, None]).square().sum(-1) * (
-            distance / focal
+            distance / lens[c]
         ) ** 2
         depth[part] = distance - (RADIUS**2 - off).clamp_min((0.3 * RADIUS) ** 2).sqrt()
     source, target, match, root = edges[1]
-    ray = F.pad((pixel - center) / focal, (0, 1), value=1.0)
+    ray = F.pad((pixel - center) / lens[views.clip, None, None], (0, 1), value=1.0)
     step = locate(
         (ray * depth[..., None])[source],
         match.double(),
         root.double(),
-        torch.full(
-            (len(source),), float(focal), dtype=torch.float64, device=views.device
-        ),
+        lens[views.clip[source]],
         center,
     )
     pose = torch.eye(4, dtype=torch.float64, device=views.device).repeat(n, 1, 1)
@@ -232,12 +240,7 @@ def start_from_sphere(views, edges, focal):
         pose[target[e]] = step[e] @ pose[source[e]]
     return Grid(
         pose,
-        torch.full(
-            (len(views.names),),
-            math.log(focal),
-            dtype=torch.float64,
-            device=views.device,
-        ),
+        lens.log(),
         views.clip,
         center,
         pixel,
@@ -364,37 +367,59 @@ def middle_of(grid, valid):
     return torch.stack([points[..., a][valid].median() for a in range(3)])
 
 
-def neighbors(views, grid, *, count=5, nearest=3.0, widest=20.0):
-    """Pairs of views from similar directions that are not already neighbors in time."""
+def neighbors(views, grid, *, count=5, nearest=3.0, widest=20.0, bridge=40.0):
+    """Select nearby frames with a share for each overlapping path.
+
+    Repeated poses in the same take are useful only for loop closure. Parallel
+    tilted paths may never enter the usual matching cone. Allow a narrow band
+    around their closest approach, still bounded by the inter-path limit.
+    """
+    if count < 1 or not 0 <= nearest < widest <= bridge < 90:
+        raise ValueError("Invalid neighbor count or angular limits")
     center = middle_of(grid, views.valid)
     eye = -torch.einsum("nji,nj->ni", grid.pose[:, :3, :3], grid.pose[:, :3, 3])
     look = F.normalize(eye - center, dim=1)
-    angle = torch.rad2deg((look @ look.T).clamp(-1, 1).acos())
-    n = len(look)
-    apart = (
-        torch.arange(n, device=look.device)[:, None]
-        - torch.arange(n, device=look.device)
-    ).abs()
-    same = views.clip[:, None] == views.clip
-    # Coinciding views of two clips tie them together. Within one clip they would add nothing.
-    allowed = torch.where(
-        same, (apart > 2 * max(GAPS)) & (angle > nearest), torch.ones_like(same)
-    ) & (angle < widest)
+    angle = torch.rad2deg((look @ look.T).clamp(-1, 1).acos()).cpu().numpy()
+    clip = views.clip.cpu().numpy()
+    paths = [np.flatnonzero(clip == c) for c in np.unique(clip)]
     source, target = [], []
-    for i in range(n):
-        ids = torch.nonzero(allowed[i])[:, 0]
-        if not len(ids):
+    for i, row in enumerate(angle):
+        groups = []
+        for group in paths:
+            apart = row[group]
+            if clip[group[0]] == clip[i]:
+                valid = (
+                    (np.abs(group - i) > 2 * max(GAPS))
+                    & (apart > nearest)
+                    & (apart < widest)
+                )
+            else:
+                limit = min(bridge, max(widest, apart.min() + widest / 3))
+                valid = apart < limit
+            ids = group[valid]
+            if len(ids):
+                groups.append(ids[np.argsort(row[ids], kind="stable")])
+        if not groups:
             continue
-        ids = ids[angle[i, ids].argsort()]
-        pick = ids[
-            torch.linspace(0, len(ids) - 1, min(count, len(ids)), device=ids.device)
-            .round()
-            .long()
-        ]
-        source.append(torch.full_like(pick, i))
-        target.append(pick)
-    empty = torch.zeros(0, dtype=torch.long, device=look.device)
-    return torch.cat(source or [empty]), torch.cat(target or [empty])
+        groups.sort(key=lambda ids: row[ids[0]])
+        if len(groups) > count:
+            # Reserve the nearest link, rotate the rest to cover many takes.
+            others = groups[1:]
+            shift = i % len(others)
+            groups = [groups[0], *(others[shift:] + others[:shift])[: count - 1]]
+        quota = [0] * len(groups)
+        for _ in range(count):
+            available = [g for g, ids in enumerate(groups) if quota[g] < len(ids)]
+            if not available:
+                break
+            quota[min(available, key=quota.__getitem__)] += 1
+        for ids, amount in zip(groups, quota, strict=True):
+            chosen = ids[np.linspace(0, len(ids) - 1, amount).round().astype(int)]
+            source.extend([i] * amount)
+            target.extend(chosen)
+    return tuple(
+        torch.tensor(x, device=look.device, dtype=torch.long) for x in (source, target)
+    )
 
 
 def guided(
@@ -451,12 +476,29 @@ def similarity(x, y, weight, rounds=20, scale=4.0):
     return k, R, t, miss
 
 
-def coarse_shift(views, source, target, zooms):
-    """Zoom and shift that best correlate eighth-size pictures of each pair (E, 3)."""
+def coarse_shift(views, source, target, zooms, *, with_score=False, texture=False):
+    """Zoom and shift from image correlation, optionally isolating interior detail."""
     level = len(views.matcher.levels) - 1
-    small = views.matcher.levels[level][0].transpose(0, 1)
+    if texture and max(views.size) <= 384:
+        level = max(0, level - 1)
+    ids, local = torch.unique(torch.cat((source, target)), return_inverse=True)
+    source, target = local.chunk(2)
+    small = views.matcher.levels[level][0].transpose(0, 1)[ids]
     small = small - small.mean((2, 3), keepdim=True)
     h, w = small.shape[2:]
+    if texture:
+        # Parallel paths can have nearly identical silhouettes while their
+        # material moves by tens of pixels. Align detail inside the contour.
+        inside = small.new_zeros(len(ids), math.prod(views.shape))
+        inside.scatter_(1, views.cell[ids], views.valid[ids].float())
+        mask = F.interpolate(
+            inside.view(len(ids), 1, *views.shape),
+            size=(h, w),
+            mode="bilinear",
+            align_corners=False,
+        )
+        smooth = F.avg_pool2d(small, 5, stride=1, padding=2, count_include_pad=False)
+        small = (small - smooth) * mask
     best = torch.full((len(source),), -math.inf, device=views.device)
     found = torch.zeros(len(source), 3, device=views.device)
     goal = torch.fft.rfft2(
@@ -487,34 +529,87 @@ def coarse_shift(views, source, target, zooms):
         found[better] = torch.stack(
             (torch.full_like(best, zoom), dx * 2.0**level, dy * 2.0**level), 1
         )[better]
-    return found
+    return (found, best) if with_score else found
 
 
-def join(
-    views,
-    grid,
-    clip,
-    *,
-    tries=9,
-    reach=4.0,
-    zooms=(0.72, 0.8, 0.88, 0.94, 1.0, 1.06, 1.14, 1.25, 1.39),
-):
-    """Move one clip into the frame of all earlier ones.
+ZOOMS = (0.72, 0.8, 0.88, 0.94, 1.0, 1.06, 1.14, 1.25, 1.39)
 
-    Every pair of frames proposes a similarity between the two surfaces. The one
-    that most matches of all pairs agree with wins, so a jaw in another position
-    or one wrong pair cannot place the clip.
-    """
-    device, least = views.device, min(150, views.width // 8)
-    spaced = lambda c, count: (
-        torch.linspace(views.first[c], views.first[c + 1] - 1, count).round().long()
+
+class _NoOverlap(ValueError):
+    """This path pair has insufficient shared geometry to anchor a transform."""
+
+
+@dataclass(frozen=True)
+class _Bridge:
+    moving: int
+    anchor: int
+    quality: float
+    source: torch.Tensor
+    target: torch.Tensor
+    start: torch.Tensor
+
+
+def _representatives(views, grid, clip, tries):
+    """Cover a path by farthest optical direction, regardless of its start or speed."""
+    start, end = views.first[clip : clip + 2]
+    axes = grid.pose[start:end, 2, :3].detach().cpu().numpy()
+    length = np.arccos(np.sum(axes[1:] * axes[:-1], axis=1).clip(-1, 1)).sum()
+    budget = min(len(axes), 2 * tries, max(tries, math.ceil(tries * length / math.pi)))
+    selected = [0]
+    nearest = np.full(len(axes), np.inf)
+    for _ in range(1, budget):
+        nearest = np.minimum(nearest, 1.0 - axes @ axes[selected[-1]])
+        nearest[selected] = -np.inf
+        selected.append(int(np.argmax(nearest)))
+    return torch.tensor(np.array(selected) + start, device=views.device)
+
+
+def _proposal(views, grid, moving, anchor, tries=9, zooms=ZOOMS, *, texture=True):
+    """Rank possible joins using cheap correlations before expensive patch matches."""
+    mine = _representatives(views, grid, moving, tries)
+    reference = _representatives(views, grid, anchor, tries)
+    source = mine.repeat_interleave(len(reference))
+    target = reference.repeat(len(mine))
+    shifts, scores = zip(
+        *(
+            coarse_shift(
+                views,
+                source[batch],
+                target[batch],
+                zooms,
+                with_score=True,
+                texture=texture,
+            )
+            for batch in torch.arange(len(source), device=views.device).split(64)
+        ),
+        strict=True,
     )
-    # The reference may be a full turn. Its first frame faces the front.
-    turn = torch.arange(-25, 26, 5) % views.count[0]
-    front = torch.cat([turn, *(spaced(c, tries) for c in range(1, clip))]).to(device)
-    mine = spaced(clip, tries).to(device)
-    source, target = mine.repeat_interleave(len(front)), front.repeat(len(mine))
-    found = coarse_shift(views, source, target, zooms)
+    shifts, scores = torch.cat(shifts), torch.cat(scores)
+    scores = scores.view(len(mine), len(reference))
+    # Keep alternatives even when one frame dominates the image correlation.
+    count = min(len(reference), max(2, tries * tries // (2 * len(mine))))
+    choices = scores.argsort(dim=1, descending=True, stable=True)[:, :count]
+    pick = (
+        choices + torch.arange(len(mine), device=views.device)[:, None] * len(reference)
+    ).flatten()
+    best = scores.max(1).values.topk(min(3, len(mine))).values.mean()
+    return _Bridge(
+        moving, anchor, float(best), source[pick], target[pick], shifts[pick]
+    )
+
+
+def join(views, grid, clip, *, tries=9, reach=4.0, zooms=ZOOMS, proposal=None):
+    """Apply a shared 3D similarity only after support from multiple frame pairs."""
+    device, least = views.device, max(6, min(150, views.width // 8))
+    if proposal is None:
+        proposal = max(
+            (
+                _proposal(views, grid, clip, anchor, tries, zooms)
+                for anchor in range(clip)
+            ),
+            key=lambda p: p.quality,
+        )
+    source, target, found = proposal.source, proposal.target, proposal.start
     center = torch.tensor([views.size[1], views.size[0]], device=device) / 2.0
     zoom, shift = found[:, :1], found[:, 1:]
     start = zoom[:, None] * (views.pixel[source] - center) + center + shift[:, None]
@@ -534,7 +629,7 @@ def join(
     ray = F.pad((spot - grid.center) / grid.focal()[j, None], (0, 1), value=1.0)
     y = torch.einsum("nba,nb->na", grid.pose[j, :3, :3], ray * z - grid.pose[j, :3, 3])
     x = grid.points()[source[e], i]
-    good = weight > 0.5
+    good = (weight > 0.5) & x.isfinite().all(1) & y.isfinite().all(1)
     e, x, y = e[good], x[good], y[good]
     count = torch.bincount(e, minlength=len(source))
     # Let no pair outvote the others by its number of matches alone.
@@ -545,19 +640,28 @@ def join(
         k, R, t, _ = similarity(
             x[own], y[own], torch.ones(int(own.sum()), dtype=x.dtype, device=device)
         )
+        if not bool(torch.isfinite(k) & (k > 0) & t.isfinite().all()):
+            continue
         agree = float(
             (vote * ((k * x @ R.T + t - y).norm(dim=1) < reach)).sum() / vote.sum()
         )
         if best is None or agree > best[0]:
             best = agree, pair, k, R, t
     if best is None:
-        raise ValueError(
-            f"No matching views between {views.names[clip]} and the clips before it"
-        )
+        raise _NoOverlap("No pair with sufficient matches")
     agree, pair, k, R, t = best
     for limit in (3.0 * reach, 2.0 * reach, reach):
         near = (k * x @ R.T + t - y).norm(dim=1) < limit
+        if int(near.sum()) < least:
+            raise _NoOverlap("Too few consistent 3D points")
         k, R, t, miss = similarity(x[near], y[near], vote[near], scale=reach / 2)
+    supported = torch.bincount(e[near], minlength=len(source)) >= max(3, least // 3)
+    if (
+        not bool(torch.isfinite(k) & (k > 0) & t.isfinite().all())
+        or source[supported].unique().numel() < 2
+        or target[supported].unique().numel() < 2
+    ):
+        raise _NoOverlap("No multi-frame consensus")
     part = views.clip == clip
     turned = grid.pose[part, :3, :3] @ R.T
     grid.pose[part, :3, 3] = k * grid.pose[part, :3, 3] - turned @ t
@@ -571,8 +675,71 @@ def join(
     }
 
 
+def _join_paths(views, grid, say):
+    """Grow a connected registration, allowing an intermediate path to bridge a gap."""
+    remaining = set(range(1, len(views.names)))
+    frontier = []
+    anchor = 0
+    while remaining:
+        frontier = [pair for pair in frontier if pair.moving in remaining]
+        frontier.extend(_proposal(views, grid, c, anchor) for c in sorted(remaining))
+        frontier.sort(key=lambda pair: pair.quality)
+        while frontier:
+            pair = frontier.pop()
+            try:
+                result = join(views, grid, pair.moving, proposal=pair)
+            except _NoOverlap:
+                # Flat interiors sometimes offer only coarse layout cues. The
+                # alternate seed must pass the same 3D multi-frame agreement.
+                retry = _proposal(views, grid, pair.moving, pair.anchor, texture=False)
+                try:
+                    result = join(views, grid, pair.moving, proposal=retry)
+                except _NoOverlap:
+                    continue
+            anchor = pair.moving
+            remaining.remove(anchor)
+            say(views.names[anchor], "joined to", views.names[pair.anchor], result)
+            break
+        else:
+            names = ", ".join(str(views.names[i]) for i in sorted(remaining))
+            raise ValueError(f"No reliable overlap for paths: {names}")
+
+
+def _require_connected(views, grid):
+    """Prevent separate camera components from being exported as one calibration."""
+    if len(views.names) < 2:
+        return
+    source = grid.clip[:, None].expand_as(grid.target)
+    target = grid.clip[grid.target]
+    active = (grid.root.abs().amax((-1, -2)) > 0).sum(-1)
+    links = (source != target) & (active >= 3)
+    n = len(views.names)
+    counts = torch.bincount(source[links] * n + target[links], minlength=n * n).reshape(
+        n, n
+    )
+    connected = (counts + counts.T >= 2).cpu().numpy()
+    reached = {0}
+    while True:
+        more = set(np.flatnonzero(connected[list(reached)].any(0))) - reached
+        if not more:
+            break
+        reached.update(more)
+    if len(reached) < n:
+        missing = ", ".join(
+            str(name) for c, name in enumerate(views.names) if c not in reached
+        )
+        raise ValueError(f"No consistent cross-path matches for: {missing}")
+
+
 def register(
-    clips, *, device="cuda", focal=2200.0, stride=STRIDE, backbone=None, verbose=True
+    clips,
+    *,
+    device="cuda",
+    focal=2200.0,
+    fixed_focals=None,
+    stride=STRIDE,
+    backbone=None,
+    verbose=True,
 ):
     """Cameras, lenses and depth of all clips in one frame. The first clip is the reference.
 
@@ -584,7 +751,28 @@ def register(
         if verbose:
             print("dense", round(time.monotonic() - start, 1), *text, flush=True)
 
+    fixed = fixed_focals is not None
+    lengths = np.asarray(fixed_focals if fixed else focal, dtype=float)
+    if (
+        lengths.shape != ((len(clips),) if fixed else ())
+        or not np.isfinite(lengths).all()
+        or np.any(lengths <= 0)
+    ):
+        raise ValueError(
+            "Provide a positive focal guess or one calibrated focal length per path"
+        )
+    if not clips or any(len(images) < 2 for images in clips.values()):
+        raise ValueError("Dense registration needs multiple frames in each path")
+    if not isinstance(stride, int) or stride < 1:
+        raise ValueError("Expected positive integer pixel spacing")
+    # A weak log-pixel prior prevents a short arc trading an unbounded lens
+    # against translation. Parallel-ring matches alone may not fix that gauge.
+    lens_options = (
+        {"fixed_focal": True} if fixed else {"log_focal_prior": (math.log(focal), 0.25)}
+    )
     views = Views(clips, device, stride)
+    if not bool(views.valid.any(1).all()):
+        raise ValueError("One or more views have no usable interior pixels")
     say(len(views.clip), "views", views.width, "pixels each")
     edges = follow_clips(views)
     chain = [edges[s * g] for g in GAPS for s in (1, -1) if s * g in edges]
@@ -605,11 +793,11 @@ def register(
             round(features.spread, 2),
             "px",
         )
-    grid = with_edges(start_from_sphere(views, edges, focal), chain)
+    grid = with_edges(start_from_sphere(views, edges, lengths), chain)
     for c, name in enumerate(views.names):
         ids = torch.nonzero(views.clip == c)[:, 0]
         settle(grid, ids, (20.0,), fixed_focal=True)
-        history = settle(grid, ids, (20.0, 2.0))
+        history = settle(grid, ids, (20.0, 2.0), **lens_options)
         say(
             name,
             "focal",
@@ -617,8 +805,7 @@ def register(
             "cost",
             round(history[-1]),
         )
-    for c in range(1, len(views.names)):
-        say(views.names[c], "joined", join(views, grid, c))
+    _join_paths(views, grid, say)
     # Tie together the views that look from the same side, of all clips and of a full turn.
     for coarse, tolerance in ((3, 25.0), (2, 10.0)):
         source, target = neighbors(views, grid)
@@ -638,8 +825,11 @@ def register(
             ),
         )
         for scale in (8.0, 2.0):
-            adjust_thinned(grid, scale=scale)
+            adjust_thinned(grid, scale=scale, **lens_options)
             rigid, typical = keep_rigid(grid)
+            if scale == 8.0:
+                across = grid.clip[:, None] != grid.clip[grid.target]
+                grid.root[across] *= RIGID_ACROSS / ACROSS
         say(
             "joined",
             len(source),
@@ -650,17 +840,20 @@ def register(
             "px, focal",
             [round(v, 1) for v in grid.log_focal.exp().tolist()],
         )
+    _require_connected(views, grid)
     features = None  # makes room for the last adjustment
-    history = adjust(grid, scale=1.0, tolerance=1.0e-5)
+    history = adjust(grid, scale=1.0, tolerance=1.0e-5, **lens_options)
     say("final cost", round(history[0]), round(history[-1]), "after", len(history) - 1)
     return views, grid
 
 
-def metric_frame(grid, valid, first):
-    """Similarity into the convention of the sparse route: nominal orbit scale, first camera facing +Z."""
+def metric_frame(grid, valid, first, *, pixels_per_unit=REFERENCE_PIXELS_PER_UNIT):
+    """Set the first camera facing +Z and the reference path's nominal image scale."""
+    if not np.isfinite(pixels_per_unit) or pixels_per_unit <= 0:
+        raise ValueError("Expected positive reference pixels per unit")
     center = middle_of(grid, valid)
     eye = -torch.einsum("nji,nj->ni", grid.pose[:, :3, :3], grid.pose[:, :3, 3])[:first]
-    unit = grid.focal()[0] / ((eye - center).norm(dim=1).median() * 2.23)
+    unit = grid.focal()[0] / ((eye - center).norm(dim=1).median() * pixels_per_unit)
     axes = grid.pose[0, :3, :3]
     W = torch.eye(4, dtype=grid.pose.dtype, device=grid.pose.device).repeat(
         len(grid.pose), 1, 1
@@ -701,13 +894,28 @@ def take_quality(grid, batch=24):
 
 
 @torch.no_grad()
-def tables(views, grid, names, points=80_000):
+def tables(
+    views,
+    grid,
+    names,
+    points=80_000,
+    *,
+    up=WORLD_UP,
+    pixels_per_unit=REFERENCE_PIXELS_PER_UNIT,
+    seed_radius=DEFAULT_SEED_RADIUS,
+):
     """A `scene.npz` of the leading neutral clips, and a camera table of every other clip.
 
     `names` lists the frame names of the neutral clips. All results share one metric frame.
     """
+    if not names or [len(clip) for clip in names] != views.count[: len(names)]:
+        raise ValueError("Expected a list of frame names for each leading neutral clip")
+    if not np.isfinite(seed_radius) or seed_radius < 0:
+        raise ValueError("Expected a nonnegative seed radius, zero for no bound")
     neutral = sum(views.count[: len(names)])
-    W, xyz = metric_frame(grid, views.valid, views.count[0])
+    W, xyz = metric_frame(
+        grid, views.valid, views.count[0], pixels_per_unit=pixels_per_unit
+    )
     focal = grid.focal()
     K = torch.eye(3, dtype=W.dtype, device=W.device).repeat(len(W), 1, 1)
     K[:, 0, 0] = K[:, 1, 1] = focal
@@ -720,7 +928,8 @@ def tables(views, grid, names, points=80_000):
     solid = good[:neutral] & (
         sigma[:neutral] < 2.0 * sigma[:neutral][good[:neutral]].median()
     )
-    solid &= xyz[:neutral].norm(dim=-1) < 249
+    if seed_radius:
+        solid &= xyz[:neutral].norm(dim=-1) < seed_radius
     i, j = torch.nonzero(solid, as_tuple=True)
     pick = torch.randperm(len(i), generator=torch.Generator().manual_seed(0))[
         :points
@@ -734,12 +943,22 @@ def tables(views, grid, names, points=80_000):
         "p": p,
         "xyz": p,
         "rgb": views.frames[cpu(i), spot[:, 1], spot[:, 0]],
-        "elevation": np.rad2deg(np.arcsin(np.clip(cpu(W[:neutral, 2, 1]), -1, 1))),
+        "world_up": unit_up(up),
+        "pixels_per_unit": float(pixels_per_unit),
+        "seed_radius": float(seed_radius),
+        "elevation": elevations(cpu(W[:neutral]), up),
+        "take_ids": cpu(views.clip[:neutral]),
+        "take_names": np.asarray(views.names[: len(names)], dtype=str),
+        "resolution": np.array(views.size[::-1], dtype=np.int32),
         "names": np.array([n for clip in names for n in clip]),
     }
     if not bool(registered[:neutral].all()):
         raise ValueError(
             f"Only {int(registered[:neutral].sum())} of {neutral} neutral views registered"
+        )
+    if len(p) < 4:
+        raise ValueError(
+            "Insufficient reliable seed points within the specified radius"
         )
     sweeps = {}
     for c in range(len(names), len(views.names)):

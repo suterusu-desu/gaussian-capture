@@ -23,6 +23,9 @@ Repository = "https://github.com/suterusu-desu/gaussian-capture"
 Issues = "https://github.com/suterusu-desu/gaussian-capture/issues"
 
 [project.optional-dependencies]
+audit = [
+    "embreex>=4",
+]
 cuda = [
     "gsplat>=1.4",
 ]
