@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import torch
 
-from gaussian_capture.geometry import quat_to_rotmat
 from gaussian_capture.error_volume import (
     EPANECHNIKOV,
     SUPPORT,
@@ -19,6 +18,7 @@ from gaussian_capture.error_volume import (
     spread_points,
     surface_weight,
 )
+from gaussian_capture.geometry import quat_to_rotmat
 from gaussian_capture.losses import fullres_dssim
 
 

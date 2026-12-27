@@ -192,7 +192,7 @@ def read_ply(path: str | Path) -> dict[str, np.ndarray]:
         n_rest = rest_flat.shape[1] // 3
         rest = rest_flat.reshape(count, 3, n_rest).transpose(0, 2, 1).copy()
         total = n_rest + 1
-        max_deg = int(round(np.sqrt(total))) - 1
+        max_deg = round(np.sqrt(total)) - 1
         idx_c = 0
         for deg in range(1, max_deg + 1):
             for k in range(2 * deg + 1):

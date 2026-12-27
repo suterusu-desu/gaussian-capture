@@ -9,8 +9,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .raster import T
 from .losses import bbox, percept, radius_loss
+from .raster import T
 
 DEFAULT_NEUTRAL_CHECK = (242, 262, 282, 311, 329, 357, 31, 50, 94, 126, 168, 190)
 DEFAULT_SEGMENTS = ((0, 192), (192, 432), (432, 672), (672, 912), (912, 1152))

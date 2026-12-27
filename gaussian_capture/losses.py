@@ -215,7 +215,8 @@ def bbox(pts: np.ndarray, dx: float, dy: float, res: int = 720) -> tuple[slice, 
 
 
 def make_optimizer(seq: list[tuple[torch.Tensor, float]], eps: float = 1.0e-11) -> torch.optim.Adam:
-    return torch.optim.Adam([dict(params=[v.requires_grad_()], lr=r, start=r) for v, r in seq], eps=eps, fused=True)
+    groups = [{"params": [v.requires_grad_()], "lr": r, "start": r} for v, r in seq]
+    return torch.optim.Adam(groups, eps=eps, fused=True)
 
 
 def at_rate(opt: torch.optim.Optimizer, scale: float) -> None:

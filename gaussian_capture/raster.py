@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
 import torch
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 C0 = 0.28209479177387814
@@ -31,12 +32,12 @@ def ensure_gsplat(gsplat_cuda_dir: str | Path | None = None) -> tuple[Any, Any]:
         if cpath.is_dir() and "gsplat.csrc" not in sys.modules:
             if str(cpath) not in sys.path:
                 sys.path.insert(0, str(cpath))
-            try:
+            # The packaged extension is optional. Allow the normal gsplat
+            # loader to supply it if the module or a shared library is absent.
+            with contextlib.suppress(ImportError, OSError):
                 import gsplat_cuda  # type: ignore[import-not-found]
 
                 sys.modules["gsplat.csrc"] = gsplat_cuda
-            except Exception:
-                pass
 
     from gsplat.cuda._wrapper import spherical_harmonics
     from gsplat.rendering import rasterization
