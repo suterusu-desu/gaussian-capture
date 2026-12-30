@@ -5,7 +5,7 @@ consumed by downstream domain repositories (`gaussian-head`, `gaussian-hair`,
 and future `gaussian-body`):
 
     <bundle>/
-      manifest.json        # schema `gaussian-capture.bundle/1`, units, axes, metadata
+      manifest.json        # schema `gaussian-capture.bundle/1`, units, axes, metadata, optional stills
       cameras.npz          # W (N,4,4), K (N,3,3), resolution (2,), optional frame_ids / splits
       splat.npz            # free-space cloud: x, q, s, o, c, optional H (SH rest)
       splat.ply            # standard 3DGRUT-compatible binary 3DGS PLY (optional/auto)
@@ -24,6 +24,7 @@ import numpy as np
 
 from .export import cloud_to_gltf_attributes, write_ply
 from .orbits import WORLD_UP, check_orbits, elevations, labels, orbit_metadata, unit_up
+from .stills import CalibratedStill, check_stills, parse_stills
 
 BUNDLE_SCHEMA = "gaussian-capture.bundle/1"
 DEFAULT_UNITS = "millimeters"
@@ -46,6 +47,7 @@ class SplatBundle:
     frame_paths: tuple[Path, ...] = ()
     matte_paths: tuple[Path, ...] = ()
     splits: dict[str, list[int]] = field(default_factory=dict)
+    stills: tuple[CalibratedStill, ...] = ()
 
     @property
     def num_views(self) -> int:
@@ -108,6 +110,7 @@ def write_bundle(
     colors_u8: np.ndarray | None = None,
     frame_paths: list[str | Path] | None = None,
     matte_paths: list[str | Path] | None = None,
+    stills: tuple[CalibratedStill, ...] | list[CalibratedStill] = (),
     splits: dict[str, list[int]] | None = None,
     units: str = DEFAULT_UNITS,
     axes: str = DEFAULT_AXES,
@@ -149,6 +152,8 @@ def write_bundle(
             )
         )
     check_orbits(W_arr, meta)
+    stills = tuple(stills)
+    check_stills(stills)
 
     missing = [k for k in REQUIRED_SPLAT_KEYS if k not in splats]
     if missing:
@@ -225,6 +230,8 @@ def write_bundle(
         "splits": dict(splits or {}),
         "metadata": meta,
     }
+    if stills:
+        manifest["stills"] = [view.record(root) for view in stills]
     (root / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=False) + "\n",
         encoding="utf-8",
@@ -249,6 +256,11 @@ def validate_bundle(path: str | Path) -> list[str]:
         return ["invalid manifest.json object"]
     if manifest.get("schema") != BUNDLE_SCHEMA:
         issues.append(f"unsupported schema: {manifest.get('schema')!r}")
+    if "stills" in manifest:
+        try:
+            parse_stills(manifest["stills"], root)
+        except (OSError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+            issues.append(f"invalid calibrated stills: {exc}")
     files = manifest.get("files", {})
     for key in ("cameras", "splat_npz"):
         rel = files.get(key)
@@ -333,4 +345,5 @@ def read_bundle(path: str | Path) -> SplatBundle:
         frame_paths=_resolve(manifest.get("frames", [])),
         matte_paths=_resolve(manifest.get("mattes", [])),
         splits={k: list(v) for k, v in manifest.get("splits", {}).items()},
+        stills=parse_stills(manifest.get("stills", []), root, check=False),
     )

@@ -23,6 +23,10 @@ Repository = "https://github.com/suterusu-desu/gaussian-capture"
 Issues = "https://github.com/suterusu-desu/gaussian-capture/issues"
 
 [project.optional-dependencies]
+align = [
+    "opencv-python-headless>=4.10",
+    "numba>=0.61",
+]
 audit = [
     "embreex>=4",
 ]

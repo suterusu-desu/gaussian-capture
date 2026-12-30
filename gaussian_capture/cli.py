@@ -109,6 +109,56 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--focal", type=float, default=2200.0)
     p_reg.add_argument("--device", default="cuda")
 
+    p_align = sub.add_parser(
+        "align", help="Refine crossing camera paths and register independent stills"
+    )
+    p_align.add_argument("bundle", type=Path)
+    p_align.add_argument("--out", type=Path, required=True)
+    p_align.add_argument(
+        "--images", type=Path, help="Original RGB uint8 .npy in camera order"
+    )
+    p_align.add_argument(
+        "--drift", action="store_true", help="Fit one rigid correction per moving take"
+    )
+    p_align.add_argument("--reference", help="Anchor take ID, defaults to first")
+    p_align.add_argument(
+        "--focus",
+        type=float,
+        nargs=6,
+        metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"),
+        help="Give extra weight to a stable region in bundle units",
+    )
+    p_align.add_argument(
+        "--stills", type=Path, help="JSON array of still pinholes with original images"
+    )
+    p_align.add_argument(
+        "--fixed-stills",
+        action="store_true",
+        help="Attach already calibrated exposures",
+    )
+    p_align.add_argument(
+        "--max-side",
+        type=int,
+        default=1792,
+        help="Longest side of final matching level",
+    )
+    p_align.add_argument(
+        "--clean-fringe",
+        action="store_true",
+        help="Cull confirmed pale exterior contaminants",
+    )
+    p_align.add_argument(
+        "--mattes", type=Path, help="Optional foreground uint8 N x H x W .npy"
+    )
+    p_align.add_argument(
+        "--plate", type=float, nargs=3, help="Known pale studio plate RGB [0,1]"
+    )
+    p_align.add_argument("--device", default="cpu")
+    p_align.add_argument(
+        "--antialiased", action="store_true", help="Apply projected opacity compensation"
+    )
+    p_align.add_argument("--no-ply", action="store_true")
+
     p_rec = sub.add_parser(
         "reconstruct",
         help="Reconstruct calibrated multi-view clips or image folders into a splat-bundle",
@@ -319,6 +369,29 @@ def main(argv: list[str] | None = None) -> int:
         "--backend", choices=("auto", "numpy", "embree"), default="auto"
     )
     args = parser.parse_args(arguments)
+    if args.cmd == "align":
+        from .calibrate import align_bundle
+
+        out = align_bundle(
+            args.bundle,
+            args.out,
+            images=args.images,
+            drift=args.drift,
+            reference=args.reference,
+            focus=args.focus,
+            stills=args.stills,
+            fixed_stills=args.fixed_stills,
+            max_side=args.max_side,
+            clean_fringe=args.clean_fringe,
+            antialiased=args.antialiased,
+            mattes=args.mattes,
+            background=args.plate,
+            device=args.device,
+            export_ply=not args.no_ply,
+            progress=lambda line: print(line, flush=True),
+        )
+        print(f"Wrote aligned splat-bundle: {out}")
+        return 0
     if args.cmd == "audit":
         from .coverage import audit_path
 
@@ -427,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "schema": b.manifest["schema"],
                     "num_views": b.num_views,
+                    "num_stills": len(b.stills),
                     "resolution": list(b.resolution),
                     "num_splats": b.num_splats,
                     "sh_degree": b.sh_degree,

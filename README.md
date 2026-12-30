@@ -69,6 +69,10 @@ gaussian-capture export path/to/bundle --ply object.ply --glb object.glb
 
 See the header of [`bundle.py`](gaussian_capture/bundle.py) for the exact schema.
 
+To correct drift between calibrated paths, add independently calibrated
+photos at their original resolutions, or remove pale backing trapped in
+fine strands, use [`gaussian-capture align`](docs/ALIGNMENT.md).
+
 ## Reconstructing fine detail
 
 Use full-resolution, synchronized stacks. The commands below use three aligned

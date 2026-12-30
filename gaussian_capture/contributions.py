@@ -4,7 +4,7 @@ Use identical activated parameters, projection and render settings. Compare a
 reconstructed pixel with the captured renderer output before attributing an
 error. Tile culling, depth ties, clipping, different filtering, or downstream
 tone mapping may change the result. This diagnostic assumes a pinhole camera,
-classic opacity, no radius cutoff and no per-pixel postprocessing.
+no radius cutoff and no per-pixel postprocessing. Classic opacity is the default.
 """
 
 from __future__ import annotations
@@ -119,7 +119,8 @@ class PinholeTrace:
     Supply physical principal-axis scales, real-first quaternions (w,x,y,z),
     scalar opacity in [0,1], a world-to-camera matrix, and pixel intrinsics.
     Match eps2d, near_plane and far_plane to the source render. No special
-    renderer or GPU dependencies are needed.
+    renderer or GPU dependencies are needed. Set antialiased=True to apply
+    projected determinant compensation before the local alpha cutoff.
     """
 
     def __init__(
@@ -134,6 +135,7 @@ class PinholeTrace:
         eps2d: float,
         near_plane: float = 0.01,
         far_plane: float = 1e10,
+        antialiased: bool = False,
     ):
         means = np.asarray(means, dtype=np.float32)
         if means.ndim != 2 or means.shape[1] != 3:
@@ -201,6 +203,9 @@ class PinholeTrace:
         det = xx * yy - xy * xy
         if not np.isfinite(det).all() or np.any(det <= 0):
             raise ValueError("Ill-conditioned projected footprint")
+        if antialiased:
+            original = cov[:, 0, 0] * cov[:, 1, 1] - xy * xy
+            self._opacity *= np.sqrt(np.clip(original / det, 0, 1))
         self._conic = yy / det, -xy / det, xx / det
         # Conservative bounds for the 1/255 local alpha threshold.
         radius = math.sqrt(2 * math.log(255)) + 1e-3
