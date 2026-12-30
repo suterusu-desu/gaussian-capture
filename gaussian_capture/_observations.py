@@ -97,19 +97,9 @@ def _kernel():
 class _Projection(PinholeTrace):
     """Reuse the CPU pixel tracer's projection, clipping and colour convention."""
 
-    def draw(self, cloud, probes, background, target):
-        height, width, channels = probes.shape
+    def fields(self, cloud):
+        """Resolve view-dependent colour once for a full sensor or its tiles."""
         color = np.asarray(cloud["c"], dtype=np.float32).copy()
-        votes = np.zeros((self.count, channels), np.float32) if channels else None
-        gradient = np.zeros(self.count, np.float32) if target is not None else None
-        if not len(self._ids):
-            return (
-                np.zeros((height, width, 4), np.float32),
-                np.zeros((height, width), np.float32),
-                color,
-                votes,
-                gradient,
-            )
         if "H" in cloud:
             degree = math.isqrt(cloud["H"].shape[1] + 1) - 1
             basis = _real_harmonics(self._rays.astype(float), degree)
@@ -123,6 +113,21 @@ class _Projection(PinholeTrace):
             color[self._ids],
             np.argsort(self._depth, kind="stable"),
         )
+        return color, fields
+
+    def draw(self, cloud, probes, background, target):
+        height, width, channels = probes.shape
+        votes = np.zeros((self.count, channels), np.float32) if channels else None
+        gradient = np.zeros(self.count, np.float32) if target is not None else None
+        if not len(self._ids):
+            return (
+                np.zeros((height, width, 4), np.float32),
+                np.zeros((height, width), np.float32),
+                np.asarray(cloud["c"], dtype=np.float32).copy(),
+                votes,
+                gradient,
+            )
+        color, fields = self.fields(cloud)
         image, alpha, output, _ = _kernel()(*fields, probes, None, None)
         if target is not None:
             full = image[..., :3] + (1 - alpha[..., None]).astype("f") * background

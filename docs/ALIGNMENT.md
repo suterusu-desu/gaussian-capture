@@ -11,7 +11,7 @@ gaussian-capture align baseline --images photos.npy --drift --stills views.json 
 gaussian-capture validate aligned
 ```
 
-The three operations can run independently. For example, attach known
+The operations can run independently. For example, attach known
 pinholes with `gaussian-capture align baseline --stills views.json --fixed-stills --out with-photos`.
 An attachment needs only the base installation.
 
@@ -88,7 +88,8 @@ The optional `stills` array extends `gaussian-capture.bundle/1` without
 changing primary camera count, resolution, take IDs or split membership.
 It contains the calibrated records, with the two input controls removed.
 Only supply independent training photographs. No additional exposure
-enters the orbit solve or the fringe decision.
+enters the orbit solve. The optional detail step changes the volume before
+the primary photographs are measured for fringe removal.
 
 ```python
 from gaussian_capture import read_bundle, render_observation
@@ -111,6 +112,56 @@ compensation for the filtered projection. The default mode is classic.
 The CPU path integrates each projected ellipse to the local alpha cutoff.
 CUDA uses stock `gsplat` with `RGB+ED`. Tile culling, frustum clamping and
 depth ties can produce small differences between backends.
+
+## Streaks at higher magnification
+
+A classic splat rasterizer adds variance in screen pixels. A thin sheet
+can rely on that variance for most of its apparent width at training
+resolution. Magnification exposes the actual small physical width. This
+can produce bright or dark straight streaks even in an opaque interior
+where no line of sight reaches the backdrop.
+
+Select registered photographs of the **same static content**. Exclude
+changed surfaces, pose or lighting and reserve some angles for inspection.
+Use a matte to restrict image support. The method excludes a 20-pixel
+margin inside the matte to keep invalid texture out of the comparison.
+Supply the background of these photographs and the variance in square
+pixels used by the primary fit.
+The free-space trainer uses `0.15`.
+
+```sh
+gaussian-capture align with-photos --detail-view detail-01 --detail-view detail-02 --detail-variance 0.15 --detail-background 0.8 0.8 0.8 --out corrected
+```
+
+Or call `resolve_detail(bundle, ["detail-01", "detail-02"], eps2d=0.15)`
+to get new splat arrays. The tiled CPU pass needs the `align` extra. Use
+classic fields only. The `--device` option for registration and fringe
+removal does not change this pass.
+
+The method estimates the finest training pitch at each centre from the
+pinhole projection and the primary training cameras. Only stills providing
+more than twice that sampling rate on both axes can contribute. It measures
+signed local contrast at original pixel scale, allowing two pixels for
+misregistration, then traces discrepancies through the depth-ordered
+composite. Only supported interiors vote for expansion. A second exposure
+resolving the same thin feature or showing a strand with open sides can
+veto a change. Photographic weights scale the evidence relative to the
+larger of one and the highest selected weight.
+
+Only unresolved principal axes of visibly contradicted elongated sites may
+widen, up to the low-pass width in world units. Opacity compensates for the
+change in effective 3D volume at training bandwidth. Positions, orientations,
+colour, spherical harmonics, point count and order stay fixed. The output
+is a single field in the usual NPZ and PLY formats. Previous per-point
+fringe measurements expire when geometry changes. To obtain fresh ones,
+start from the unfiltered volume and combine `--detail-view` with
+`--clean-fringe --images photos.npy` in the same call.
+
+Inspect the result at original scale and under magnification in unseen
+angles. The compensation is approximate under occlusion. Mismatched
+photographs can soften legitimate fine detail. This correction cannot add
+missing texture, resolve missing geometry or recover new fibres. Avoid
+repeated passes on the same volume.
 
 ## Pale backing on fine detail
 

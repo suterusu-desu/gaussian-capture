@@ -148,6 +148,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Cull confirmed pale exterior contaminants",
     )
     p_align.add_argument(
+        "--detail-view",
+        action="append",
+        help="Correct under-resolved streaks against this still ID (repeatable, CPU)",
+    )
+    p_align.add_argument(
+        "--detail-variance",
+        type=float,
+        default=0.15,
+        help="Classic rasterizer variance of the original fit, in squared pixels",
+    )
+    p_align.add_argument(
+        "--detail-background",
+        type=float,
+        nargs=3,
+        metavar=("R", "G", "B"),
+        default=0.8,
+        help="Studio background RGB of the detail images in [0,1]",
+    )
+    p_align.add_argument(
         "--mattes", type=Path, help="Optional foreground uint8 N x H x W .npy"
     )
     p_align.add_argument(
@@ -155,7 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_align.add_argument("--device", default="cpu")
     p_align.add_argument(
-        "--antialiased", action="store_true", help="Apply projected opacity compensation"
+        "--antialiased",
+        action="store_true",
+        help="Apply projected opacity compensation",
     )
     p_align.add_argument("--no-ply", action="store_true")
 
@@ -382,6 +403,9 @@ def main(argv: list[str] | None = None) -> int:
             stills=args.stills,
             fixed_stills=args.fixed_stills,
             max_side=args.max_side,
+            detail_views=args.detail_view,
+            detail_variance=args.detail_variance,
+            detail_background=args.detail_background,
             clean_fringe=args.clean_fringe,
             antialiased=args.antialiased,
             mattes=args.mattes,

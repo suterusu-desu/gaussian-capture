@@ -13,6 +13,7 @@ from PIL import Image
 from ._observations import Observer
 from .alignment import refine_drift, register_still
 from .bundle import read_bundle, validate_bundle, write_bundle
+from .detail import resolve_detail
 from .fringe import clean_fringe as filter_fringe
 from .orbits import orbit_metadata, training_indices
 from .stills import CalibratedStill, check_stills, parse_stills
@@ -84,6 +85,9 @@ def align_bundle(
     stills=None,
     fixed_stills=False,
     max_side=1792,
+    detail_views=None,
+    detail_variance=0.15,
+    detail_background=0.8,
     clean_fringe=False,
     antialiased=False,
     mattes=None,
@@ -96,15 +100,18 @@ def align_bundle(
 
     Supply full-resolution originals and initial pinholes as calibrated stills
     or a JSON path. Either primary frame paths or an ordered RGB stack provide
-    cross-take and cleanup evidence. Independent stills never enter those fits.
+    cross-take and fringe evidence. Only named stills supply optional detail
+    measurements. A combined fringe pass sees the adjusted geometry.
     """
     dest = Path(out)
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise FileExistsError("Choose a new output directory for the aligned bundle")
-    if not (drift or clean_fringe or stills is not None):
+    if not (drift or clean_fringe or stills is not None or detail_views is not None):
         raise ValueError(
-            "Select drift correction, still registration or fringe cleanup"
+            "Select drift correction, still registration, detail or fringe cleanup"
         )
+    if detail_views is not None and antialiased:
+        raise ValueError("Detail correction is for classic capture fields only")
     if not drift and (reference is not None or focus is not None):
         raise ValueError("Reference or focus requires drift correction")
     if not clean_fringe and (mattes is not None or background is not None):
@@ -167,6 +174,18 @@ def align_bundle(
             )
         views.append(view)
     splats = b.splats
+    if detail_views is not None:
+        b = replace(b, stills=tuple(views))
+        splats = resolve_detail(
+            b,
+            detail_views,
+            eps2d=detail_variance,
+            background=detail_background,
+            progress=progress,
+        )
+        if clean_fringe:
+            b = replace(b, splats=splats)
+            observe = Observer(b, device=device, eps=detail_variance)
     if clean_fringe:
         if progress:
             progress(

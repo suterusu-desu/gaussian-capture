@@ -22,6 +22,7 @@ _EXPORTS: dict[str, str] = {
     "refine_drift": ".alignment",
     "register_still": ".alignment",
     "clean_fringe": ".fringe",
+    "resolve_detail": ".detail",
     "render_observation": "._observations",
     "C0": ".export",
     "FLIP": ".export",
