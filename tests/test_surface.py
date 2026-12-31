@@ -106,6 +106,31 @@ def test_outline_points_are_exact_even_where_the_average_is_not():
     assert np.median(abs(_miss(fixed.position))) < 0.45
 
 
+def test_outlines_correct_an_average_that_is_far_off():
+    from scipy.ndimage import distance_transform_edt
+
+    W, K, images, depth = _capture()
+    inside = [np.isfinite(z.numpy()) for z in depth]
+    outside = torch.as_tensor(np.stack([distance_transform_edt(~m) for m in inside]))
+    box = -RADII - 9, RADII + 9
+    maps = _maps(W, K, depth, -5.0, outside)
+    volume, bound, start, voxel = fuse(maps, *box, voxel=3.0, band=9.0, device="cpu")
+
+    def touches(**options):
+        views = zip(images, W, K, inside, strict=True)
+        return np.concatenate([rims(*v, volume, start, 3, **options) for v in views])
+
+    rows = touches(hull=bound)
+    assert len(touches()) < 0.1 * len(rows)
+    assert np.percentile(abs(_miss(rows[:, :3])), 90) < 1.0
+    rim, deep = gather(rows, cell=3.0), crossings(volume, bound, start, voxel)
+    fixed = calibrate(deep, rim, reach=60, width=30)
+    near = cKDTree(rim.position).query(deep.position)[0] < 10
+    assert near.mean() > 0.5  # the cameras stand on an arc and see few outlines in front
+    assert np.median(_miss(deep.position[near])) < -3.0
+    assert np.median(abs(_miss(fixed.position[near]))) < 0.7
+
+
 def test_outlines_limit_the_surface_where_nothing_was_measured():
     from scipy.ndimage import distance_transform_edt
 
@@ -141,6 +166,23 @@ def test_an_outline_of_another_shape_is_recognized():
     x = x / np.linalg.norm(x / RADII, axis=1)[:, None]
     cut = overshoot(torch.as_tensor(x), W, K, torch.as_tensor(outside))
     assert cut[5] > 6 and (cut < 2.5).sum() == len(W) - 1
+
+
+def test_a_part_that_differs_does_not_spoil_the_rest_of_an_outline():
+    from scipy.ndimage import distance_transform_edt
+
+    W, K, _, depth = _capture()
+    inside = np.stack([z.isfinite().numpy() for z in depth])
+    low = inside.any((0, 2)).nonzero()[0][-1] - 25
+    inside[5, low:] = False  # one photograph ends higher up
+    outside = torch.as_tensor(np.stack([distance_transform_edt(~m) for m in inside]))
+    x = np.random.default_rng(0).normal(size=(40000, 3))
+    x = torch.as_tensor(x / np.linalg.norm(x / RADII, axis=1)[:, None])
+    assert overshoot(x, W, K, outside)[5] > 6
+    cut, trust = overshoot(x, W, K, outside, limit=6.0, around=8)
+    assert (cut < 2.5).all()
+    assert trust[5, : low - 12].all() and not trust[5, low + 10][inside[4, low + 10]].any()
+    assert trust[[0, 4, 6]].all()
 
 
 def test_pixels_beside_a_depth_jump_are_found():

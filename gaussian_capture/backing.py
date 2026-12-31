@@ -58,13 +58,15 @@ def paired_loss(
     photo: torch.Tensor,
     plate: torch.Tensor,
     background: torch.Tensor,
+    ignored: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Supervise coverage and strand gradients with the same sorted Gaussian rays.
 
     Both composition equations have the same premultiplied foreground. A
     dark-on-dark fit can hide an opaque, background-colored halo. It will not
     match the recorded bright view. Estimate reliability from the target pair
-    alone, so optimizing coverage cannot switch off a hard ray.
+    alone, so optimizing coverage cannot switch off a hard ray. Pixels marked
+    in `ignored` (H, W) count nowhere.
     """
     with torch.no_grad():
         direction = plate - background
@@ -75,6 +77,9 @@ def paired_loss(
         edge = F.max_pool2d(t[..., 0][None], 5, 1, 2)[0, ..., None]
         chroma = (delta - trans * direction).abs().amax(-1, keepdim=True)
         confidence = 1.0 / (1.0 + (chroma / 0.052).square())
+        if ignored is not None:
+            trust = trust * ~ignored[..., None]
+            confidence = confidence * ~ignored[..., None]
         weight = edge * confidence
     # Retain gradients through both terms, in particular through coverage.
     residual = rendered + (1.0 - alpha) * direction - photo
@@ -114,6 +119,6 @@ class PhotographicBacking:
         photo = self.frames[j].float() / 255.0
         return soft_matte(target, photo, local_plate(target, photo, self.colors[j], background), background)[:2]
 
-    def loss(self, index, rendered, alpha, target, background):
+    def loss(self, index, rendered, alpha, target, background, ignored=None):
         j = self.indices[int(index)]
-        return paired_loss(rendered, alpha, target, self.frames[j].float() / 255.0, self.colors[j], background)
+        return paired_loss(rendered, alpha, target, self.frames[j].float() / 255.0, self.colors[j], background, ignored)

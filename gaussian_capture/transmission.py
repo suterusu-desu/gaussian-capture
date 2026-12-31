@@ -98,8 +98,11 @@ def opacity_limits(opacity, factor):
 
 
 @torch.no_grad()
-def constrain(field, pair, cameras, intrinsics, target, bg, closed, rasterize):
-    """A single preliminary multi-view sweep at fixed training calibration."""
+def constrain(field, pair, cameras, intrinsics, target, bg, closed, rasterize, ignored=None):
+    """A single preliminary multi-view sweep at fixed training calibration.
+
+    `ignored(j)` marks pixels of a view that tell nothing about its rays.
+    """
     x, _, scale, opacity = field[:4]
     hits = RayEvidence.zeros(opacity)
     for j in pair.indices:
@@ -111,6 +114,9 @@ def constrain(field, pair, cameras, intrinsics, target, bg, closed, rasterize):
             cut = torch.as_tensor(
                 below_cut((matte > 0.24).cpu().numpy(), jump=9), device=x.device
             )
+        skip = None if ignored is None else ignored(j)
+        if skip is not None:
+            cut = skip if cut is None else cut | skip
         upper = coverage_bound(matte, confidence[..., 0], cut)
         _, alpha = rasterize(
             field, cameras[j], intrinsics[j], bg, res=(width, height), with_alpha=True

@@ -12,7 +12,9 @@ counts while the surface that all views agree on fits in it. Generated footage
 often changes the subject at the ends of a path.
 
 The average rounds off thin parts, which no view sees from the front for long.
-The outlines show those exactly, so they give points of their own.
+On bare skin it can also come out too flat, since the camera solve and the depth
+share the same few features. The outlines show both exactly, so they give points
+of their own, and the averaged points around them move along.
 """
 
 from __future__ import annotations
@@ -304,12 +306,24 @@ def fuse(maps, low, high, *, voxel=0.8, band=3.2, device="cuda", block=2_000_000
     return total.view(6, *dims), bound[2].view(*dims), start, voxel
 
 
-def rims(image, w, k, inside, volume, start, voxel, *, minimum=1.5, reach=2.5):
+def rims(
+    image, w, k, inside, volume, start, voxel, *,
+    minimum=1.5, reach=2.5, hull=None, touch=(14.0, 45.0), trust=None,
+):  # fmt: skip
     """Points where the outline of one photograph touches the subject.
 
     The sight line through an outline is tangent to the surface. That fixes the
     distance in the picture plane, to a fraction of a pixel. The place along the
     line is where it comes closest to the averaged surface.
+
+    Bare skin can fool that average by several millimeters. A line that passes
+    it by more than `reach` still gets its place from `hull`, the `bound` of
+    `fuse`, if the outlines of all views leave it a single short stretch where
+    it can touch the subject. A line along a broad shape such as a skull stays
+    close to it for a while. One past a nose or an ear does not, and those move
+    a little between photographs. So only stretches within `touch` count, in
+    units of the points. `trust` is a coarser image that tells where the
+    outline counts.
     """
     device = volume.device
     h, width = inside.shape
@@ -317,6 +331,9 @@ def rims(image, w, k, inside, volume, start, voxel, *, minimum=1.5, reach=2.5):
     edge = inside & ~binary_erosion(inside, border_value=1)
     v, u = np.nonzero(edge)
     keep = (u > 7) & (v > 7) & (u < width - 8) & (v < h - 8)
+    if trust is not None:
+        rows, columns = trust.shape
+        keep &= trust[(v * rows // h).clip(0, rows - 1), (u * columns // width).clip(0, columns - 1)]
     u, v = u[keep], v[keep]
     if not len(u):
         return np.zeros((0, 9))
@@ -366,7 +383,23 @@ def rims(image, w, k, inside, volume, start, voxel, *, minimum=1.5, reach=2.5):
     )[0, 0, 0]  # fmt: skip
     near = torch.where((grid.abs() < 1).all(-1), near, 50.0)
     gap, i = near.min(1)
-    good = (gap.abs() < reach).cpu().numpy()
+    good = gap.abs() < reach
+    if hull is not None:
+        free = F.grid_sample(
+            hull[None, None].float(), grid.flip(-1)[None, None], align_corners=True,
+            padding_mode="border",
+        )[0, 0, 0]  # fmt: skip
+        free = torch.where((grid.abs() < 1).all(-1), free, 50.0)
+        # Outlines differ by a pixel or two, so this one may pass just outside.
+        least = free.amin(1, keepdim=True)
+        free = (free < least + 0.5 * voxel) & (least < 2 * voxel)
+        starts = free[:, :1].sum(1) + (free[:, 1:] & ~free[:, :-1]).sum(1)
+        length = free.sum(1)
+        alone = ~good & (gap > 0) & (starts == 1) & (length >= touch[0]) & (length <= touch[1])
+        middle = (free * torch.arange(len(z), device=device)).sum(1) / length.clamp_min(1)
+        i = torch.where(alone, middle.round().long(), i)
+        good |= alone
+    good = good.cpu().numpy()
     point = point[torch.arange(len(i), device=device), i]
     normal = np.einsum("na,ab->nb", slope, w[:2, :3].cpu().numpy())
     # Tilt the picture normal so that it is square to the slanted sight line.
@@ -408,7 +441,8 @@ def calibrate(surface, rim, *, reach=15.0, width=6.0, weak=3.0):
     tree = cKDTree(surface.position)
     distance, i = tree.query(rim.position, k=8, workers=-1)
     there = surface.take(i)
-    use = (distance < 4.0) & _alike(rim, there)
+    # On bare skin the average can be so far off that nothing is closer.
+    use = (distance < np.where(distance[:, :1] < 4.0, 4.0, 8.0)) & _alike(rim, there)
     miss = ((rim.position[:, None] - there.position) * there.normal).sum(-1)
     miss = np.nanmedian(np.where(use, miss, np.nan)[use.sum(1) > 2], 1)
     rim = rim.take(use.sum(1) > 2)
@@ -518,23 +552,35 @@ def limits(bound, start, voxel, measured, *, gap=3.0):
     return Surface(data[:, :3], data[:, 3:], np.zeros((len(data), 3)), none, none)
 
 
-def overshoot(points, W, K, outside):
+def overshoot(points, W, K, outside, *, limit=None, around=12):
     """99th percentile of how far a view's outline cuts into the surface points.
 
     `outside` holds the distance of each pixel to the outline. The result is in
-    units of the points.
+    units of the points. A bust may end in another place in every photograph, or
+    a collar may move. With `limit`, every outline is ignored within `around`
+    pixels of points that it cuts off by more than that. Returns also where the
+    outlines still count, (N, H, W).
     """
     x = points @ W[:, :3, :3].transpose(1, 2) + W[:, None, :3, 3]
-    result = []
-    for y, k, empty in zip(x, K, outside, strict=True):
+    result, trust = [], torch.ones_like(outside, dtype=torch.bool)
+    for y, k, empty, keep in zip(x, K, outside, trust, strict=True):
         u, v = (
             (y[:, a] / y[:, 2] * k[a, a] + k[a, 2]).floor().long() for a in (0, 1)
         )
         h, w = empty.shape
         seen = (y[:, 2] > 0) & (u >= 0) & (v >= 0) & (u < w) & (v < h)
-        gap = empty[v[seen], u[seen]] * y[seen, 2] / k[0, 0]
+        u, v = u[seen], v[seen]
+        gap = empty[v, u] * y[seen, 2] / k[0, 0]
+        if limit is not None and bool((gap > limit).any()):
+            count = torch.zeros(h * w, device=empty.device)
+            count.index_add_(0, (v * w + u)[gap > limit], count.new_ones(int((gap > limit).sum())))
+            # A single stray point is no part of the subject.
+            count = F.avg_pool2d(count.view(1, 1, h, w), 5, 1, 2, divisor_override=1)
+            keep &= F.max_pool2d((count >= 3).float(), 2 * around + 1, 1, around)[0, 0] == 0
+            gap = gap[keep[v, u]]
         result.append(gap.quantile(0.99) if len(gap) else gap.new_tensor(torch.inf))
-    return torch.stack(result)
+    result = torch.stack(result)
+    return result if limit is None else (result, trust)
 
 
 def measure(
@@ -651,7 +697,8 @@ def measure(
     rough = crossings(*fuse(maps(none), *box, voxel=1.5 * voxel, **options))
     sure = rough.position[rough.views > np.median(rough.views)][::5]
     sure = torch.as_tensor(sure, dtype=pose.dtype, device=device)
-    cut = overshoot(sure, pose, scaled, outside)
+    cut, trust = overshoot(sure, pose, scaled, outside, limit=4 * voxel)
+    outside *= trust
     fits = cut < 1.5 * voxel
     say(
         round(time.monotonic() - began, 1),
@@ -671,6 +718,8 @@ def measure(
             volume,
             start,
             voxel,
+            hull=bound,
+            trust=trust[i].cpu().numpy(),
         )
         for i in torch.nonzero(fits)[:, 0].tolist()
     ]

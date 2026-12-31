@@ -252,6 +252,17 @@ def reduce(grid, damping, pivot, *, scale=1.0, batch=24, fixed_focal=False):
     return system, gradient, free, kept, value
 
 
+def _spread(grid, H, g, pivot):
+    """Place equations of single cameras in the order of `reduce`."""
+    n = len(grid.pose)
+    size = 6 * n + len(grid.log_focal)
+    at = torch.cat((torch.arange(6 * n, device=H.device).view(n, 6), 6 * n + grid.clip[:, None]), 1)
+    system = torch.zeros((size, size), dtype=torch.float64, device=H.device)
+    system.index_put_((at[:, :, None], at[:, None, :]), H.double(), accumulate=True)
+    right = torch.zeros(size, dtype=torch.float64, device=H.device)
+    return system, right.index_put_((at,), g.double(), accumulate=True), pivot
+
+
 @torch.no_grad()
 def adjust(
     grid,
@@ -263,11 +274,17 @@ def adjust(
     fixed_focal=False,
     batch=24,
     log_focal_prior=None,
+    own=None,
 ):
     """Levenberg-Marquardt on cameras, lenses and depths.
 
     An optional (mean, standard deviation) prior in log pixels stabilizes
     weak perspective on short paths. Costs include this term when supplied.
+
+    `own` adds least squares that every camera has to satisfy on its own, such
+    as an outline: matrices (N, 7, 7) and right sides (N, 7) for its six
+    unknowns and its lens at the given cameras, and the pivot of `move` that
+    they refer to. They also decide where the first camera stands.
     """
     if log_focal_prior is not None:
         mean, sigma = log_focal_prior
@@ -277,6 +294,9 @@ def adjust(
             )
         precision = 1.0 / sigma**2
     history, pivot = [], middle(grid)
+    if own is not None:
+        extra, aim, pivot = _spread(grid, *own)
+        gone = torch.zeros_like(aim)
     while len(history) <= iterations and damping < 1.0e8:
         system, gradient, free, kept, value = reduce(
             grid, damping, pivot, scale=scale, batch=batch, fixed_focal=fixed_focal
@@ -286,6 +306,11 @@ def adjust(
             system.diagonal()[-len(offset) :] += precision
             gradient[-len(offset) :] += precision * offset
             value += precision * float(offset.square().sum())
+        if own is not None:
+            system += extra
+            gradient += extra @ gone - aim
+            value += float(gone @ (extra @ gone) - 2 * (aim @ gone))
+            free[:6] = True
         history = history or [value]
         ids = torch.nonzero(free)[:, 0]
         factor, bad = torch.linalg.cholesky_ex(system[ids[:, None], ids])
@@ -318,6 +343,9 @@ def adjust(
         reached = cost(trial, scale, batch)
         if log_focal_prior is not None:
             reached += precision * float((trial.log_focal - mean).square().sum())
+        if own is not None:
+            there = gone + step
+            reached += float(there @ (extra @ there) - 2 * (aim @ there))
         if not reached < value:
             damping *= 8.0
             if damping > 1.0e6:
@@ -328,6 +356,8 @@ def adjust(
             trial.log_focal,
             trial.inverse,
         )
+        if own is not None:
+            gone = there
         history.append(reached)
         damping = max(damping / 6.0, 1.0e-9)
         if value - reached < tolerance * value:

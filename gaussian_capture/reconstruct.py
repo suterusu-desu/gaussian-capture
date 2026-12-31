@@ -290,6 +290,8 @@ def reconstruct_bundle(
     pixels_per_unit: float | None = None,
     seed_radius: float | None = None,
     stride: int = 10,
+    surface: str | Path | None = None,
+    surface_band: float = 0.3,
     device: str = "cuda",
     seed: int = 57,
     save_frames: bool = False,
@@ -304,7 +306,12 @@ def reconstruct_bundle(
     `dense_register.register` on the input clips. Set `closed=True` for full bodies or
     closed objects (disables the open-neck visual-hull cut) and `max_radius=None` to
     remove the default 225 mm bust radial bound.
+
+    A measured `surface` of the same capture replaces the splats of the skin
+    after growth, and keeps the new ones within `surface_band` of it.
     """
+    if surface is not None and (trainer is not None or sh_upgrader is not None):
+        raise ValueError("A measured surface needs the built-in trainer")
     clips = _load_clips(sources, extra_orbits)
     images_u8 = np.concatenate(list(clips.values()), axis=0)
     n_views, height, width, _ = images_u8.shape
@@ -406,7 +413,15 @@ def reconstruct_bundle(
         def outside(pts):
             return solid.distance(pts) > hull_slack_mm
 
-    options = {}
+    options, hold = {}, None
+    if surface is not None:
+        from .surface import Surface
+        from .surface_hold import SurfaceHold
+
+        hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
+        if matte_arr is not None and matte_arr.ndim == 4 and matte_arr.shape[-1] == 3:
+            hold.witness(W, K, matte_arr, bg_rgb if bg_rgb is not None else (bg_value,) * 3)
+        options["hold"] = hold
     if trainer is None:
         from .freespace import train_freespace_3dgs
 
@@ -452,6 +467,9 @@ def reconstruct_bundle(
                 up=up,
                 refinement=Refinement(view_ratio=view_ratio),
             )
+            if hold is not None:
+                hold.forget()
+                sh_options["hold"] = hold
         target_u8 = matte_arr if (matte_arr is not None and matte_arr.ndim == 4) else images_u8
         cloud = sh_upgrader(
             cloud,
@@ -484,6 +502,7 @@ def reconstruct_bundle(
         "crossing": crossing,
         "directional": directional,
         "view_ratio": view_ratio,
+        "surface_band": surface_band if hold is not None else None,
     }
     for key in ("pixels_per_unit", "seed_radius", "focal_locked"):
         if key in scene:

@@ -30,6 +30,7 @@ from .losses import (
 from .orbits import WORLD_UP
 from .raster import C0, T, ensure_gsplat
 from .sampling import angular_weights, draw_epoch
+from .surface_hold import SurfaceHold
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -121,6 +122,7 @@ def train_freespace_3dgs(
     elevation: float = 0.0,
     up=WORLD_UP,
     directional: bool = False,
+    hold: SurfaceHold | None = None,
 ) -> dict[str, np.ndarray]:
     """Optimize a free-space multiview 3DGS field directly in capture-space millimeters.
 
@@ -128,7 +130,8 @@ def train_freespace_3dgs(
     where a tomographic error volume finds the remaining error, over the
     `refine` range of iterations. The number of splats stays fixed.
     Splats that `outside` marks move as well. At most `room` points are added,
-    those farthest from their neighbors first.
+    those farthest from their neighbors first. With `hold`, splats near the
+    measured surface stay on it.
     """
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed + 36)
@@ -161,6 +164,13 @@ def train_freespace_3dgs(
     src = torch.as_tensor(images_u8, dtype=torch.uint8, device=dev)
     bg = torch.full((3,), bg_value, dtype=torch.float32, device=dev)
 
+    if hold is not None:
+        if init_cloud is not None:
+            init_cloud = hold.resurface(init_cloud)
+        else:
+            init_cloud = hold.cloud()
+        free = hold.free(points_mm)
+        points_mm, colors_u8 = points_mm[free], colors_u8[free]
     rad, keep = usable_points(
         points_mm, max_spacing=max_spacing, max_radius=max_radius
     )
@@ -211,9 +221,13 @@ def train_freespace_3dgs(
             if watch:
                 pred, means = pred
             target = src[j].float() / 255.0
+            if hold is not None:
+                target = hold.fair(j, pred, target)
             loss = freespace_crit(pred, target) + 0.0015 * torch.relu(a[2].amax(1) - 4.0).mean()
             loss.backward()
             opt.step()
+            if hold is not None:
+                hold.apply(x, q, s, o)
             if watch:
                 grad = means.absgrad[0].norm(dim=-1)
                 pull += torch.stack((grad, (grad > 0).float()), 1)
@@ -238,6 +252,8 @@ def train_freespace_3dgs(
                         [x, q, s, o, c], opt, sources, torch.where(idle)[0][:len(sources)], axis=axis
                     )
                     guide.volume.relocate()
+                    if hold is not None:
+                        hold.forget()
                     if step < refine[0] + refine[2] or step + refine[2] > refine[1]:
                         print("Relocated", len(sources), "of", len(x), "splats at", step, flush=True)
                     guide.reset(len(x))
@@ -266,6 +282,7 @@ def upgrade_freespace_sh3(
     crossing: float | None = None,
     elevation: float = 0.0,
     up=WORLD_UP,
+    hold: SurfaceHold | None = None,
 ) -> dict[str, np.ndarray]:
     """Refine a free-space 3DGS field with degree-3 spherical harmonics against matted multiview photos.
 
@@ -334,13 +351,18 @@ def upgrade_freespace_sh3(
             opt.zero_grad(set_to_none=True)
             pred, alpha = _draw_freespace(current_cloud(), W[j], K[j], bg, res=res, with_alpha=True)
             target = goal(j)
-            loss = pair.loss(j, pred, alpha, target, bg) if pair is not None else 0.0
+            ignored = None if hold is None else hold.ignored(j)
+            loss = pair.loss(j, pred, alpha, target, bg, ignored) if pair is not None else 0.0
             if refinement.backdrop:
                 coverage, trust = pair.matte(j, target, bg)
+                if ignored is not None:
+                    trust = trust * ~ignored[..., None]
                 loss = loss + refinement.backdrop * matte_loss(alpha, coverage, trust)
                 # Keep the known backdrop where the photographs disagree about coverage.
                 new = random_backdrop(bg, trust)
                 pred, target = over_backdrop(pred, alpha, bg, new), over_backdrop(target, coverage, bg, new)
+            if hold is not None:
+                target = hold.fair(j, pred, target)
             loss = loss + freespace_crit(pred, target)
             if features is not None and step > late:
                 loss = loss + refinement.perceptual * features(pred, target)
@@ -350,6 +372,8 @@ def upgrade_freespace_sh3(
             if glossy is not None:
                 hold_views(H, glossy)
             opt.step()
+            if hold is not None:
+                hold.apply(x, q, S, O)
 
     with torch.no_grad():
         keys = ("x", "q", "s", "o", "c", "H") if H is not None else ("x", "q", "s", "o", "c")

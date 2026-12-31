@@ -25,6 +25,8 @@ from .freespace import _draw_freespace
 from .geometry import quat_to_rotmat
 from .losses import at_rate, hold_views, make_optimizer, sobel_edge_loss, ssim_map
 from .sampling import bundle_weights, draw_epoch
+from .surface import Surface
+from .surface_hold import SurfaceHold
 from .transmission import constrain
 from .visibility import fingerprint, observation_ids
 
@@ -103,11 +105,12 @@ def _sh_gate(harmonics, ratio, mass=None):
 
 
 @torch.no_grad()
-def exterior_votes(x, pair, cameras, intrinsics, target, bg, closed):
+def exterior_votes(x, pair, cameras, intrinsics, target, bg, closed, ignored=None):
     """Agreement of calibrated empty-space rays at primitive centres.
 
     A ray through a cut boundary need not be empty in a new pose. Count only
     measured rays, separately at point support and across a 5x5 footprint.
+    `ignored(j)` marks pixels of a view that tell nothing about its rays.
     """
     count = x.new_zeros(len(x))
     total = count.clone()
@@ -119,6 +122,9 @@ def exterior_votes(x, pair, cameras, intrinsics, target, bg, closed):
             obj = (coverage[..., 0] > 0.24).cpu().numpy()
             cut = torch.as_tensor(below_cut(obj, jump=9), device=x.device)
             empty &= ~cut[..., None]
+        skip = None if ignored is None else ignored(j)
+        if skip is not None:
+            empty &= ~skip[..., None]
         border = F.max_pool2d((~empty).float().permute(2, 0, 1), 5, 1, 2)[0]
         p = x @ cameras[j, :3, :3].T + cameras[j, :3, 3]
         uv = p @ intrinsics[j].T
@@ -164,11 +170,16 @@ def limit_scale(log_scale, pixel, risk):
     return goal.scatter(1, order, goal)
 
 
-def _paired_error(pair, j, target, bg, image, alpha, transmission=False):
+def _paired_error(pair, j, target, bg, image, alpha, transmission=False, ignored=None):
     coverage, trust = pair.matte(j, target, bg)
+    if ignored is not None:
+        trust = trust * ~ignored[..., None]
+        coverage = torch.where(ignored[..., None], alpha.detach(), coverage)
     photo = pair.frames[pair.indices[j]].float() / 255.0
     plate = local_plate(target, photo, pair.colors[pair.indices[j]], bg)
     residual = image + (1 - alpha) * (plate - bg) - photo
+    if ignored is not None:
+        residual = residual * ~ignored[..., None]
     edge = F.max_pool2d((1 - coverage).permute(2, 0, 1), 17, 1, 8).permute(1, 2, 0)
     trust = trust * (0.04 + 0.96 * (edge * 9).clamp(0.0, 1.0))
     coverage_loss = (((alpha - coverage).square() + 0.0001).sqrt() * trust).mean()
@@ -266,13 +277,15 @@ def refine_cloud(
     strength=1.0,
     transmission=False,
     seed=101,
+    hold=None,
     device="cuda",
 ):
     """Optimize native RGB; paired mode accepts aligned original RGB photographs.
 
     Each stage only reads pixels at the training indices. The optional
     tomographic pass changes material locations, so run it before measuring
-    free-space contradictions from photographic plates.
+    free-space contradictions from photographic plates. A `hold` keeps splats
+    on a measured surface, see `surface_hold`.
     """
     b = bundle
     w, h = b.resolution
@@ -336,14 +349,17 @@ def refine_cloud(
         closed = meta.get("closed_subject", False)
         if transmission:
             opacity, ceiling_o, supported = constrain(
-                initial, pair, cameras, k, target, bg, closed, _draw_freespace
-            )
+                initial, pair, cameras, k, target, bg, closed, _draw_freespace,
+                None if hold is None else hold.ignored,
+            )  # fmt: skip
             o.copy_(_logit(opacity))
             gate = supported.to(o)
             max_log = _logit(ceiling_o)
             limit = 0.95 * pixel + 0.64 * span.clamp(0.35 * pixel, 3 * pixel)
         else:
-            empty, point = exterior_votes(x, pair, cameras, k, target, bg, closed)
+            empty, point = exterior_votes(
+                x, pair, cameras, k, target, bg, closed, None if hold is None else hold.ignored
+            )
             gate, risk = footprint_support(scale, pixel, empty, point)
             limit = 1.23 * pixel + span.clamp(0.3 * pixel, 2.6 * pixel) * 0.6
         probs = 0.73 * coverage + 0.27 / len(ids)
@@ -396,7 +412,8 @@ def refine_cloud(
                 absgrad=allocator is not None,
             )
             image = result[0] if allocator or pair else result
-            goal = target(j)
+            shown = target(j)
+            goal = shown if hold is None else hold.fair(j, image, shown)
             err = image - goal
             loss = (
                 0.65 * (err.square() + 0.00004).sqrt().mean()
@@ -410,8 +427,9 @@ def refine_cloud(
             if pair:
                 weight = 0.58 + 0.42 * tail if transmission else 0.16 + 0.84 * tail
                 loss = loss + strength * weight * _paired_error(
-                    pair, j, goal, bg, image, result[1], transmission
-                )
+                    pair, j, shown, bg, image, result[1], transmission,
+                    None if hold is None else hold.ignored(j),
+                )  # fmt: skip
             loss.backward()
             if allocator:
                 allocator.observe(
@@ -439,6 +457,8 @@ def refine_cloud(
                     high = first.clamp_min(ceiling)
                     high = high + (ceiling - high) * min(1.0, 2.4 * t)
                     s.copy_(torch.minimum(high, s.clamp_min(np.log(0.155 * pixel))))
+                if hold is not None:
+                    hold.apply(x, q, s, o)
             step += 1
         print(
             "epoch",
@@ -452,6 +472,8 @@ def refine_cloud(
         if allocator and ep == 1:
             allocator.apply(params, opt, pixel, ref, glossy, first, limit)
             allocator = None
+            if hold is not None:
+                hold.forget()
     valid = gate >= 0.002
     if not valid.any():
         raise ValueError("No supported primitives")
@@ -461,7 +483,17 @@ def refine_cloud(
     return result
 
 
-def refine_bundle(source, targets, out, *, photos=None, export_ply=True, **kwargs):
+def refine_bundle(
+    source,
+    targets,
+    out,
+    *,
+    photos=None,
+    export_ply=True,
+    surface=None,
+    surface_band=0.3,
+    **kwargs,
+):
     b = read_bundle(source)
     if Path(out).exists() and (not Path(out).is_dir() or any(Path(out).iterdir())):
         raise FileExistsError("Refine into a new directory")
@@ -469,12 +501,23 @@ def refine_bundle(source, targets, out, *, photos=None, export_ply=True, **kwarg
     def stack(p):
         return np.load(p, allow_pickle=False, mmap_mode="r")
 
+    hold = None
+    if surface is not None:
+        device = kwargs.get("device", "cuda")
+        hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
+        hold.witness(b.W, b.K, stack(targets), kwargs["background"])
     splats = refine_cloud(
-        b, stack(targets), photos=None if photos is None else stack(photos), **kwargs
+        b,
+        stack(targets),
+        photos=None if photos is None else stack(photos),
+        hold=hold,
+        **kwargs,
     )
     meta = dict(b.manifest.get("metadata", {}))
     stage = {key: v for key, v in kwargs.items() if key != "device"}
     stage.update(geometry=fingerprint(b), paired=photos is not None)
+    if hold is not None:
+        stage["surface_band"] = surface_band
     meta["refinements"] = [*meta.get("refinements", []), stage]
     if kwargs.get("elevation") is not None:
         meta["elevation_weight"] = kwargs["elevation"]

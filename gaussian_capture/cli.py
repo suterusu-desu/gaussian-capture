@@ -55,6 +55,26 @@ def main(argv: list[str] | None = None) -> int:
         "--eps", type=float, default=0.15, help="Rasterizer screen variance"
     )
 
+    p_turn = sub.add_parser(
+        "views", help="Render a bundle from new cameras, with a stills manifest"
+    )
+    p_turn.add_argument("bundle", type=Path)
+    p_turn.add_argument("out", type=Path, help="New folder for the pictures")
+    p_turn.add_argument(
+        "--yaw", type=float, nargs="+", default=[-40.0, -20.0, 0.0, 20.0, 40.0]
+    )
+    p_turn.add_argument("--pitch", type=float, nargs="+", default=[0.0])
+    p_turn.add_argument(
+        "--reference", type=int, default=0, help="Capture camera at zero yaw and pitch"
+    )
+    p_turn.add_argument(
+        "--target", type=float, nargs=3, help="Point to turn around, in capture units"
+    )
+    p_turn.add_argument("--width", type=float, help="Span of a picture, capture units")
+    p_turn.add_argument("--size", type=int, default=1536)
+    p_turn.add_argument("--tags", nargs="*", default=[])
+    p_turn.add_argument("--device", default="cuda")
+
     p_pol = sub.add_parser(
         "refine", help="Refine a bundle against native targets at fixed calibration"
     )
@@ -100,6 +120,10 @@ def main(argv: list[str] | None = None) -> int:
     p_pol.add_argument("--seed", type=int, default=101)
     p_pol.add_argument("--device", default="cuda")
     p_pol.add_argument("--no-ply", action="store_true")
+    p_pol.add_argument(
+        "--surface", type=Path, help="Keep splats on this measured surface"
+    )
+    p_pol.add_argument("--surface-band", type=float, default=0.3)
 
     p_reg = sub.add_parser(
         "register", help="Calibrate one or more paths and save a scene"
@@ -123,6 +147,65 @@ def main(argv: list[str] | None = None) -> int:
     p_surf.add_argument("--voxel", type=float, default=0.8, help="In capture units")
     p_surf.add_argument("--stride", type=int, default=3, help="Pixel spacing")
     p_surf.add_argument("--device", default="cuda")
+
+    p_set = sub.add_parser(
+        "settle", help="Correct slow drift of registered cameras by the outlines of the subject"
+    )
+    p_set.add_argument("scene", type=Path, help="Registered scene.npz")
+    p_set.add_argument("images", nargs="+", type=Path, help="Frames in camera order")
+    p_set.add_argument("--out", required=True, type=Path)
+    p_set.add_argument("--rounds", type=int, default=3)
+    p_set.add_argument("--views", type=int, default=256, help="Frames that make the model")
+    p_set.add_argument(
+        "--outline", type=float, default=0.1, help="Weight of the outlines against the matches"
+    )
+    p_set.add_argument("--device", default="cuda")
+
+    p_move = sub.add_parser(
+        "move", help="Bring a bundle into the frame of another capture of the same subject"
+    )
+    p_move.add_argument("bundle", type=Path)
+    p_move.add_argument("--surface", required=True, type=Path, help="Measured surface of the bundle")
+    p_move.add_argument("--onto", required=True, type=Path, help="Measured surface of the other capture")
+    p_move.add_argument("--out", required=True, type=Path)
+    p_move.add_argument("--surface-out", type=Path, help="Write the moved surface here")
+
+    p_place = sub.add_parser(
+        "place", help="Find the cameras of single stills on a trained field"
+    )
+    p_place.add_argument("bundle", type=Path)
+    p_place.add_argument("stills", type=Path, help="JSON list of stills with rough cameras")
+    p_place.add_argument("--out", required=True, type=Path)
+    p_place.add_argument("--background", nargs=3, type=float, required=True)
+    p_place.add_argument("--device", default="cuda")
+
+    p_cut = sub.add_parser(
+        "cutout", help="Put a solid subject from a pale studio onto another backdrop"
+    )
+    p_cut.add_argument("sources", nargs="+", type=Path, help="Frames in camera order")
+    p_cut.add_argument("--background", nargs=3, type=float, required=True)
+    p_cut.add_argument("--out", required=True, type=Path, help="New .npy for `refine`")
+    p_cut.add_argument("--photos", type=Path, help="Also write the plain frames, joined")
+
+    p_close = sub.add_parser(
+        "closeup", help="Add the fine detail of a few large stills to a trained field"
+    )
+    p_close.add_argument("bundle", type=Path)
+    p_close.add_argument("targets", type=Path, help="RGB uint8 .npy the field was trained on")
+    p_close.add_argument("stills", type=Path, help="JSON list of stills with rough cameras")
+    p_close.add_argument("--out", required=True, type=Path)
+    p_close.add_argument("--background", nargs=3, type=float, required=True)
+    p_close.add_argument("--surface", type=Path, help="Keep splats on this measured surface")
+    p_close.add_argument("--surface-band", type=float, default=0.3)
+    p_close.add_argument("--unit", type=float, default=1.0, help="Capture units per mm")
+    p_close.add_argument(
+        "--coarse", type=float, default=2.0, help="Detail below this size, in mm, is from the stills"
+    )
+    p_close.add_argument("--detail", type=float, default=0.25, help="Splat distance in mm")
+    p_close.add_argument("--budget", type=int, default=1_800_000, help="Most splats in all")
+    p_close.add_argument("--steps", type=int, default=12000)
+    p_close.add_argument("--preview", type=Path, help="Folder for the prepared pictures")
+    p_close.add_argument("--device", default="cuda")
 
     p_align = sub.add_parser(
         "align", help="Refine crossing camera paths and register independent stills"
@@ -213,6 +296,18 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Optional pre-solved scene.npz (W, K, p/xyz, rgb)",
+    )
+    p_rec.add_argument(
+        "--surface",
+        type=Path,
+        default=None,
+        help="Output of `surface` for this scene. Splats start and stay on it",
+    )
+    p_rec.add_argument(
+        "--surface-band",
+        type=float,
+        default=0.3,
+        help="How far a splat may leave that surface, in mm",
     )
     p_rec.add_argument(
         "--mattes",
@@ -488,6 +583,22 @@ def main(argv: list[str] | None = None) -> int:
             f"Registered {len(scene['W'])} cameras from {len(scene['take_names'])} takes"
         )
         return 0
+    if args.cmd == "settle":
+        from .settle import settle_scene
+
+        if args.out.suffix.lower() != ".npz" or args.out.exists():
+            parser.error("Use a new .npz path for the settled cameras")
+        settle_scene(
+            args.scene,
+            args.images,
+            args.out,
+            rounds=args.rounds,
+            views=args.views,
+            outline=args.outline,
+            device=args.device,
+            say=lambda *text: print("settle", *text, flush=True),
+        )
+        return 0
     if args.cmd == "surface":
         import numpy as np
 
@@ -510,6 +621,52 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         result.save(args.out)
         return 0
+    if args.cmd == "cutout":
+        import numpy as np
+
+        from .cutout import cut_out
+        from .reconstruct import _load_clips
+
+        if any(p is not None and p.exists() for p in (args.out, args.photos)):
+            parser.error("Use new .npy paths for the frames")
+        frames = np.concatenate(list(_load_clips(args.sources, ()).values()))
+        np.save(args.out, cut_out(frames, args.background))
+        if args.photos is not None:
+            np.save(args.photos, frames)
+        return 0
+    if args.cmd == "place":
+        from .placing import place_stills
+
+        place_stills(
+            args.bundle, args.stills, args.out, background=args.background, device=args.device,
+            say=lambda *text: print("place", *text, flush=True),
+        )  # fmt: skip
+        return 0
+    if args.cmd == "move":
+        from .moving import move_capture
+
+        report = move_capture(
+            args.bundle, args.surface, args.onto, args.out, surface_out=args.surface_out
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+    if args.cmd == "closeup":
+        from .closeup import etch_bundle
+
+        options = {k: v for k, v in vars(args).items() if k != "cmd"}
+        paths = [options.pop(k) for k in ("bundle", "targets", "stills", "out")]
+        etch_bundle(
+            *paths,
+            say=lambda *text: print("closeup", *text, flush=True),
+            **options,
+        )
+        return 0
+    if args.cmd == "views":
+        from .turntable import render_views
+
+        options = {k: v for k, v in vars(args).items() if k != "cmd"}
+        print("Wrote", render_views(options.pop("bundle"), options.pop("out"), **options))
+        return 0
     if args.cmd == "refine":
         from .refine import refine_bundle
 
@@ -529,6 +686,8 @@ def main(argv: list[str] | None = None) -> int:
             view_ratio=args.view_ratio,
             seed=args.seed,
             device=args.device,
+            surface=args.surface,
+            surface_band=args.surface_band,
             export_ply=not args.no_ply,
         )
         print(f"Wrote refined splat-bundle: {out}")
@@ -615,6 +774,8 @@ def main(argv: list[str] | None = None) -> int:
             max_spacing=args.max_spacing,
             max_radius=max_radius,
             growth_steps=args.growth_steps,
+            surface=args.surface,
+            surface_band=args.surface_band,
             crossing=args.crossing,
             directional=args.directional,
             view_ratio=args.view_ratio,

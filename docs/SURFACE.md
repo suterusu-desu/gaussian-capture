@@ -51,3 +51,114 @@ an ear, lie far inside them.
 - The frames must show one rigid pose. Blinks and speech spoil the average.
 - Shiny or untextured areas stay thin. More light from the front helps more
   than a finer `--voxel`.
+
+## Settle the cameras first
+
+Registration follows skin from frame to frame. On bare or generated skin the
+links can drift, so some frames end up turned by a degree or two. The surface
+then comes out too flat there, and its outlines disagree with it.
+
+```sh
+gaussian-capture settle scene.npz level.npy high.npy --out settled.npz
+```
+
+Each round measures the surface and then solves the matches between frames
+together with the outlines of that surface. The matches hold the lens and the
+motion from frame to frame. The outlines take out the slow drift. The printed
+distance of the outlines should fall and then stay.
+
+A higher `--outline` follows the outlines more closely. If the subject is not
+quite rigid, that costs detail, because frames then agree less about its skin.
+The surface stage prints the share of pixels that were measured. If that falls
+by more than a few hundredths against the scene before, use a lower value.
+
+A bust or a collar may end in another place in every frame of a generated
+video. Such parts are left out of the outlines, and the rest still counts.
+
+## Train a field on it
+
+A field can start from the measured points and stay on them:
+
+```sh
+gaussian-capture reconstruct photos.npy --scene scene.npz --surface surface.npz --sh-epochs 11 --out held
+gaussian-capture refine held photos.npy --bg-rgb 0.8 0.8 0.8 --surface surface.npz --out fine
+```
+
+After growth, the splats on or under the measured skin are replaced by thin
+opaque sheets. They may slide, turn and grow, but leave the surface by at most
+`--surface-band` (0.3 mm). The depth of such a field can be measured, and it
+does not turn into fog when it is bent by a rig. The rest of the field trains
+freely. Remove hair from the archive first, because strands are no surface.
+
+For a bare head, or anything else with sharp edges, `cutout` makes the dark
+targets that `refine` compares with the original frames:
+
+```sh
+gaussian-capture cutout level.npy high.npy --background 0.15 0.16 0.18 --out dark.npy --photos photos.npy
+```
+
+A generated head is not the same in every frame. Its bust may end elsewhere or
+its crown sit lower. The surface is what most frames agree on. Where a frame of
+a flat backdrop shows none of it, that part of the frame is left out. Otherwise
+the skin there would turn transparent or take the color of the backdrop.
+
+An opaque sheet cannot fake a highlight with depth. Use `--sh-epochs`, or skin
+looks flat.
+
+## Add the detail of large stills
+
+One pixel of a 720p orbit covers about half a millimeter of a head. `closeup`
+takes everything finer than `--coarse` millimeters from a few larger stills:
+
+```sh
+gaussian-capture closeup fine dark.npy stills.json --background 0.15 0.16 0.18 --surface surface.npz --preview check --out detailed
+```
+
+`stills.json` lists them as in [ALIGNMENT.md](ALIGNMENT.md), with cameras that
+are right within a few degrees and centimeters. The lens stays as given, so take
+it from the photograph. Each still is placed as a whole, then a smooth flow
+takes out what is left. The still may come from another moment or generator.
+Shape and larger colors stay as the video has them.
+
+Every place takes its detail from the still that sees it best, and splats there
+are split until they are `--detail` millimeters apart. A higher `weight` in the
+list lets a still win more of its surroundings. Give the front view more, so no
+seam runs through an eye. Few stills with little overlap work better than many.
+Leave out stills that show hair where the field has none.
+
+Look at the pictures in `--preview` first. They show what the field is asked to
+look like, and which part each still has. A printed flow of more than a few
+millimeters means a still did not fit.
+
+A still that shows something else, such as closed eyes, must not add its detail.
+It can still get an accurate camera from the parts that agree:
+
+```sh
+gaussian-capture place detailed blink.json --background 0.15 0.16 0.18 --out placed
+```
+
+The new bundle holds the stills of the old one and those of the list. Expect the
+printed outlines to overlap by more than 95 %.
+
+## Join two captures of one person
+
+Two videos share neither a frame nor a scale. `move` brings one of them, with
+its splats, cameras and stills, into the frame of the other:
+
+```sh
+gaussian-capture move bare --surface bare.npz --onto haired-skin.npz --out moved --surface-out moved.npz
+```
+
+It lays the measured surfaces on each other where both show the same, so a face
+is enough if the skull is under hair in one of them. Take the hair out of that
+surface first. The report gives the share of points that `matched` and how far
+they still miss. Every start should reach about the same share.
+
+## Look at it
+
+`views` renders a field from new cameras and writes the pictures with a stills
+manifest. Yaw and pitch are degrees from one capture camera.
+
+```sh
+gaussian-capture views held pictures --yaw -40 0 40 --pitch 0 12 --size 1536
+```
