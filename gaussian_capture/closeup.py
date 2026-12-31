@@ -149,6 +149,7 @@ def _gray(image):
 @torch.no_grad()
 def prepare(
     draw, photos, W, K, center, unit, *, priority=None, side=1024, coarse=2.0, say=lambda *text: None,
+    color_views=(),
 ):  # fmt: skip
     """Register stills on a field and make the pictures it should show.
 
@@ -177,7 +178,12 @@ def prepare(
         full_shown = F.interpolate(shown, (h, w), mode="bilinear", align_corners=False)
         big = F.interpolate(flow, (h, w), mode="bilinear", align_corners=False) * 2
         whole = F.interpolate(mask, (h, w), mode="nearest")
-        target, off = finer(full_shown, warped(full, big).clamp(0, 1), whole, 2 * coarse / typical)
+        aligned = warped(full, big).clamp(0, 1)
+        target, off = finer(full_shown, aligned, whole, 2 * coarse / typical)
+        if i in color_views:
+            # An angle missing from the video can have unreliable low-frequency
+            # shading too. Keep the same correspondence and visibility checks.
+            target = aligned
         # Pinholes and the grain of single splats do not decide who sees a place.
         r = max(1, round(1.0 / typical))
         solid = -F.max_pool2d(-F.max_pool2d(mask, 2 * r + 1, 1, r), 2 * r + 1, 1, r)
@@ -268,10 +274,12 @@ def seen(points, views, *, reach):
 def etch(
     field, W, K, frames, ids, chances, views, *, bg, unit=1.0, detail=0.25, budget=1_800_000,
     steps=12000, size=1024, hold=None, seed=7, say=lambda *text: None,
+    color_views=(),
 ):  # fmt: skip
     """Train a field on tiles of prepared stills and on the video at once.
 
-    `detail` is the wanted distance of splats in mm. The harmonics stay fixed.
+    `detail` is the wanted distance of splats in mm. The harmonics stay fixed
+    except where the selected colour stills see the surface.
     Each video frame is compared on another backdrop, seen through the field as
     it was. On one backdrop alone, edges would take its color.
     """
@@ -293,7 +301,14 @@ def etch(
     say(f"{before} splats, {len(field[0])} after splitting those that carry detail")
     x, q, s, o, c, *rest = (a.clone() for a in field)
     s, o, c = s.log(), torch.logit(o.clamp(1e-5, 1 - 1e-5)), torch.logit(c.clamp(1e-5, 1 - 1e-5))
-    opt = make_optimizer([(x, 0.006 * unit), (q, 0.0015), (s, 0.006), (o, 0.025), (c, 0.05)])
+    rates = [(x, 0.006 * unit), (q, 0.0015), (s, 0.006), (o, 0.025), (c, 0.05)]
+    angular = None
+    if color_views and rest:
+        # Permit directional changes only on the visible layer of colour stills.
+        # Its angular fit is supervised by the regular orbit in the same step.
+        angular = seen(x, [depths[i] for i in color_views], reach=2 * unit) > 0.1
+        rates.append((rest[0], 0.0015))
+    opt = make_optimizer(rates)
     spots = [(i, y, u) for i, v in enumerate(views) for y, u in tiles(v.weight, size)]
     if not spots:
         raise ValueError("No still adds anything to this field")
@@ -329,6 +344,8 @@ def etch(
         image, goal = over_backdrop(image, alpha, plate, new), over_backdrop(goal, through, plate, new)
         far = freespace_crit(image, goal if hold is None else hold.fair(j, image, goal))
         (near + far).backward()
+        if angular is not None:
+            rest[0].grad.mul_(angular[:, None, None])
         opt.step()
         with torch.no_grad():
             s.clamp_(float(np.log(0.03 * unit)), top)
@@ -346,7 +363,7 @@ def etch(
 def etch_bundle(
     source, targets, stills, out, *, background, surface=None, surface_band=0.3, unit=1.0,
     coarse=2.0, detail=0.25, budget=1_800_000, steps=12000, preview=None, device="cuda",
-    say=lambda *text: None,
+    say=lambda *text: None, color_still=(),
 ):  # fmt: skip
     """Write a bundle whose skin also holds the detail of roughly placed stills."""
     from pathlib import Path
@@ -371,12 +388,16 @@ def etch_bundle(
     names = [n for n in "xqsocH" if n in b.splats]
     field = [torch.as_tensor(b.splats[n], dtype=torch.float32, device=device) for n in names]
     records = read_stills(stills)
+    color_views = [i for i, r in enumerate(records) if r.id in color_still]
+    if len(color_views) != len(color_still):
+        raise ValueError("Expected distinct colour still IDs in the supplied list")
     photos = [Image.open(r.image).convert("RGB") for r in records]
     views = prepare(
         drawer(field, background), photos,
         torch.as_tensor(np.stack([r.W for r in records]), device=device).double(),
         torch.as_tensor(np.stack([r.K for r in records]), device=device).double(),
         np.median(b.splats["x"], 0), unit, priority=[r.weight for r in records], coarse=coarse, say=say,
+        color_views=color_views,
     )  # fmt: skip
     for view, record in zip(views, records, strict=True):
         view.name = record.id
@@ -388,15 +409,16 @@ def etch_bundle(
     hold = None
     if surface is not None:
         hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
-        hold.witness(b.W, b.K, frames, background)
+        hold.witness(b.W, b.K, frames, background, ids=observation_ids(b))
     ids = observation_ids(b)
     chances = bundle_weights(b, ids)
     done = etch(
         field, b.W, b.K, frames, ids, chances / chances.sum(), views, bg=background, unit=unit,
-        detail=detail, budget=budget, steps=steps, hold=hold, say=say,
+        detail=detail, budget=budget, steps=steps, hold=hold, say=say, color_views=color_views,
     )  # fmt: skip
     meta = dict(b.manifest.get("metadata", {}))
     meta["closeup"] = {"stills": [r.id for r in records], "detail": detail, "coarse": coarse}
+    meta["closeup"].update(color_stills=list(color_still), steps=steps, budget=budget)
     kept = [
         type(r)(r.id, r.image, r.resolution, v.W.cpu().numpy(), v.K.cpu().numpy(), r.tags, r.matte, r.weight)
         for r, v in zip(records, views, strict=True)

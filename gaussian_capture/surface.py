@@ -63,11 +63,17 @@ class Surface:
     def take(self, keep) -> Surface:
         return Surface(*(value[keep] for value in vars(self).values()))
 
-    def save(self, path):
+    def save(self, path, *, geometry=None, views_used=None):
+        source = {}
+        if geometry is not None or views_used is not None:
+            if geometry is None or views_used is None:
+                raise ValueError("Supply both the volume fingerprint and its view IDs")
+            source = {"geometry": geometry, "views_used": views_used}
         with Path(path).open("xb") as stream:
             np.savez_compressed(
                 stream,
                 schema=SCHEMA,
+                **source,
                 **{k: np.asarray(v, "f4") for k, v in vars(self).items()},
             )
 

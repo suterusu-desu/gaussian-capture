@@ -106,3 +106,17 @@ def test_a_frame_that_misses_a_part_has_no_say_there(monkeypatch):
     goal = torch.as_tensor(frames[1]).float() / 255
     (hold.fair(1, image, goal) - image).abs().sum().backward()
     assert (image.grad[:, 20:30] == 0).all() and (image.grad[:, 10:18] != 0).all()
+
+    class TrainingOnly:
+        shape = frames.shape
+
+        def __len__(self):
+            return len(frames)
+
+        def __getitem__(self, key):
+            assert np.array_equal(key, [1])
+            return frames[key]
+
+    hold.witness(*eyes, TrainingOnly(), (40 / 255,) * 3, ids=[1], edge=2)
+    assert not hold.ignored(0).any()
+    assert torch.equal(hold.ignored(1), second)

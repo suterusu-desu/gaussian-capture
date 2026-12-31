@@ -114,7 +114,7 @@ class SurfaceHold:
         self.disputed = None
 
     @torch.no_grad()
-    def witness(self, W, K, targets, background, *, edge: int = 3):
+    def witness(self, W, K, targets, background, *, edge: int = 3, ids=None):
         """Find where a photograph shows backdrop although the surface is there.
 
         `targets` are uint8 RGB frames on one flat `background`. A generated head
@@ -130,9 +130,10 @@ class SurfaceHold:
         def grown(mask, r):
             return F.max_pool2d(mask, 2 * r + 1, 1, r)
 
-        found = []
-        for i in range(0, len(targets), 8):
-            part = slice(i, i + 8)
+        ids = np.arange(len(targets)) if ids is None else np.asarray(ids)
+        found = torch.zeros((len(targets), *shape), dtype=torch.bool, device=self.device)
+        for i in range(0, len(ids), 8):
+            part = ids[i : i + 8]
             there = [
                 torch.as_tensor(np.asarray(a[part]), dtype=torch.float32, device=self.device)
                 for a in (W, K)
@@ -143,8 +144,8 @@ class SurfaceHold:
             # Only what is open over some width, and not where an outline fits.
             missed = claimed & (grown(1 - grown(solid, 2), 2) > 0)
             missed = grown(1 - grown((~missed).float(), 1), 1 + edge) > 0
-            found.append((claimed & missed)[:, 0])
-        self.disputed = torch.cat(found)
+            found[torch.as_tensor(part, device=self.device)] = (claimed & missed)[:, 0]
+        self.disputed = found
         return self
 
     def ignored(self, j: int):
@@ -214,7 +215,10 @@ class SurfaceHold:
         return {k: np.concatenate((v, cloud[k][keep])) for k, v in sheets.items()}
 
     def _tie(self, x: torch.Tensor):
-        place, normal, out, beside = self.plane(x.detach().cpu().numpy())
+        # Limit the working set of neighbourhood queries on dense detail runs.
+        points = x.detach().cpu().numpy()
+        blocks = [self.plane(points[i : i + 250000]) for i in range(0, len(points), 250000)]
+        place, normal, out, beside = (np.concatenate(a) for a in zip(*blocks, strict=True))
         good = (beside < 2.5 * self.width) & (abs(out) <= self.reach)
 
         def tensor(value, dtype=x.dtype):

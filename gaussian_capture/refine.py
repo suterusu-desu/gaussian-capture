@@ -276,6 +276,7 @@ def refine_cloud(
     view_ratio=1.0,
     strength=1.0,
     transmission=False,
+    opaque_edges=False,
     seed=101,
     hold=None,
     device="cuda",
@@ -305,6 +306,10 @@ def refine_cloud(
         raise ValueError("Invalid refinement settings")
     if transmission and photos is None:
         raise ValueError("Transmission requires aligned photographs")
+    if transmission and opaque_edges:
+        raise ValueError("Choose either opaque outlines or strand transmission")
+    if opaque_edges and photos is None:
+        raise ValueError("Opaque edges require paired photographs")
     if error_budget and (photos is not None or epochs < 3):
         raise ValueError(
             "Redistribution needs at least three epochs without paired plates"
@@ -331,6 +336,13 @@ def refine_cloud(
 
     names = "xqsoc" + ("H" if b.sh_degree else "")
     initial = _long_axes([cast(b.splats[key]) for key in names], pixel, extra)
+    pair = None
+    if photos is not None:
+        pair = PhotographicBacking(photos, targets.shape, ids, device)
+    if opaque_edges:
+        from .opaque import opaque_rim
+
+        initial = opaque_rim(initial, pair, cameras, k, target, bg)
     x, q, scale, opacity, rgb = initial[:5]
     s = scale.log()
     o, c = _logit(opacity), _logit(rgb)
@@ -343,9 +355,7 @@ def refine_cloud(
     first = s.clone()
     ref = x.clone()
     span = scale.amax(1)
-    pair = None
     if photos is not None:
-        pair = PhotographicBacking(photos, targets.shape, ids, device)
         closed = meta.get("closed_subject", False)
         if transmission:
             opacity, ceiling_o, supported = constrain(
@@ -361,6 +371,14 @@ def refine_cloud(
                 x, pair, cameras, k, target, bg, closed, None if hold is None else hold.ignored
             )
             gate, risk = footprint_support(scale, pixel, empty, point)
+            if opaque_edges:
+                # A small number of shifted outlines must not carve off good
+                # material. Repeated clear rays outside the whole footprint
+                # are evidence even at a cut that moves between views.
+                clear, _ = exterior_votes(x, pair, cameras, k, target, bg, True)
+                gate *= (1 - ((clear - 0.15) / 0.09).clamp(0, 1))
+                risk = torch.maximum(risk, ((clear - 0.01) / 0.055).clamp(0, 1))
+                glossy &= risk < 0.5
             limit = 1.23 * pixel + span.clamp(0.3 * pixel, 2.6 * pixel) * 0.6
         probs = 0.73 * coverage + 0.27 / len(ids)
         rates = [0.018 * pixel, 0.001, 0.007, 0.046, 0.022, 0.001]
@@ -430,6 +448,9 @@ def refine_cloud(
                     pair, j, shown, bg, image, result[1], transmission,
                     None if hold is None else hold.ignored(j),
                 )  # fmt: skip
+                if opaque_edges:
+                    coverage_j, trust_j = pair.matte(j, shown, bg)
+                    loss = loss + (trust_j * (result[1] - coverage_j).abs()).mean()
             loss.backward()
             if allocator:
                 allocator.observe(
@@ -459,6 +480,10 @@ def refine_cloud(
                     s.copy_(torch.minimum(high, s.clamp_min(np.log(0.155 * pixel))))
                 if hold is not None:
                     hold.apply(x, q, s, o)
+                if opaque_edges:
+                    floor = min(0.26 * pixel, hold.thickness) if hold is not None else 0.26 * pixel
+                    s.clamp_min_(float(np.log(floor)))
+                    c.copy_(_logit(torch.lerp(c.sigmoid(), rgb, 0.06 * risk[:, None])))
             step += 1
         print(
             "epoch",
@@ -505,7 +530,7 @@ def refine_bundle(
     if surface is not None:
         device = kwargs.get("device", "cuda")
         hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
-        hold.witness(b.W, b.K, stack(targets), kwargs["background"])
+        hold.witness(b.W, b.K, stack(targets), kwargs["background"], ids=observation_ids(b))
     splats = refine_cloud(
         b,
         stack(targets),

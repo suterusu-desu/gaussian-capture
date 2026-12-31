@@ -60,3 +60,27 @@ def test_tiles_cover_the_weight():
         covered[y : y + 128, x : x + 128] = True
     assert covered[weight > 0].all()
     assert (0, 0) not in spots
+
+
+def test_broad_colour_needs_an_explicit_still(monkeypatch):
+    import gaussian_capture.closeup as module
+
+    side = 128
+    W = torch.eye(4).repeat(2, 1, 1)
+    K = torch.tensor([[100.0, 0, 64], [0, 100.0, 64], [0, 0, 1]]).repeat(2, 1, 1)
+
+    def place(draw, full, pose, lens, center, side):
+        return pose, lens, 0, torch.ones_like(full[:, :1])
+
+    def draw(pose, lens, shape):
+        a = torch.ones(1, 1, *shape)
+        return 0.25 * a.expand(1, 3, *shape), a, a * 100
+
+    monkeypatch.setattr(module, "place_still", place)
+    monkeypatch.setattr(module, "follow", lambda a, b, m: torch.zeros(1, 2, *a.shape[2:]))
+    photo = np.full((side, side, 3), 140, dtype="u1")
+    fine, full = module.prepare(draw, [photo, photo], W, K, np.zeros(3), 1, color_views=[1])
+    assert fine.target[64, 64, 0] == 64
+    assert full.target[64, 64, 0] == 140
+    assert torch.equal(fine.weight, full.weight)
+    assert full.weight[64, 64] > 0

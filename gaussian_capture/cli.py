@@ -124,6 +124,10 @@ def main(argv: list[str] | None = None) -> int:
         "--surface", type=Path, help="Keep splats on this measured surface"
     )
     p_pol.add_argument("--surface-band", type=float, default=0.3)
+    p_pol.add_argument(
+        "--opaque-edges", action="store_true",
+        help="Refit unstable silhouette colours from opaque interiors of paired photos",
+    )
 
     p_reg = sub.add_parser(
         "register", help="Calibrate one or more paths and save a scene"
@@ -146,6 +150,11 @@ def main(argv: list[str] | None = None) -> int:
     p_surf.add_argument("--out", required=True, type=Path)
     p_surf.add_argument("--voxel", type=float, default=0.8, help="In capture units")
     p_surf.add_argument("--stride", type=int, default=3, help="Pixel spacing")
+    p_surf.add_argument(
+        "--from-splats", action="store_true",
+        help="Fuse visible splat depths instead of matching photographs",
+    )
+    p_surf.add_argument("--max-views", type=int, help="Training cameras for splat depth fusion")
     p_surf.add_argument("--device", default="cuda")
 
     p_set = sub.add_parser(
@@ -204,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
     p_close.add_argument("--detail", type=float, default=0.25, help="Splat distance in mm")
     p_close.add_argument("--budget", type=int, default=1_800_000, help="Most splats in all")
     p_close.add_argument("--steps", type=int, default=12000)
+    p_close.add_argument(
+        "--color-still", action="append", default=[], metavar="ID",
+        help="Also fit broad colour from this registered still (repeatable)",
+    )
     p_close.add_argument("--preview", type=Path, help="Folder for the prepared pictures")
     p_close.add_argument("--device", default="cuda")
 
@@ -607,6 +620,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.out.suffix.lower() != ".npz" or args.out.exists():
             parser.error("Use a new .npz path for the measured surface")
+        if args.from_splats:
+            from .splat_surface import write_surface
+
+            if args.images:
+                parser.error("--from-splats uses a bundle without extra images")
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            surface = write_surface(
+                args.capture, args.out, voxel=args.voxel, device=args.device,
+                maximum=128 if args.max_views is None else args.max_views,
+            )
+            print(f"{len(surface)} points from the visible volume")
+            return 0
+        if args.max_views is not None:
+            parser.error("--max-views needs --from-splats")
         images = None
         if args.images:
             images = np.concatenate(list(_load_clips(args.images, ()).values()))
@@ -678,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
             photos=args.photos,
             strength=args.strength,
             transmission=args.transmission,
+            opaque_edges=args.opaque_edges,
             epochs=args.epochs,
             extra=args.extra,
             error_budget=args.error_budget,

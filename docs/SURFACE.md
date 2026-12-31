@@ -1,4 +1,4 @@
-# Measure a surface from the photographs
+# Measure a surface
 
 A splat field is trained to look right. Smooth skin can become a translucent
 layer several millimetres deep, so its depth is a poor ruler for fitting a
@@ -13,7 +13,45 @@ A bundle needs its frames (`--save-frames`), or name them after it. Only its
 training views are used. `scene.npz` needs `W`, `K` and seed points `p`. The
 step needs a GPU and takes one to two minutes for a few hundred frames.
 
-## What it does
+## Measure the volume itself
+
+For a dense opaque subject, measure what the splats present to a renderer.
+This is a separate source of geometry. Record any prior surface used to
+train the splats when comparing the two.
+
+```sh
+gaussian-capture surface bundle --from-splats --max-views 128 --out depth.npz
+```
+
+This mode needs a calibrated splat bundle. It samples training IDs in order
+and reads no photographs. Each ray accumulates a depth histogram using the
+same footprint, ordering and transmittance as a color render. Interpolate
+depth within the dominant layer around half opacity. Reject thin coverage,
+mixed layers and depth jumps before fusing in world space. A small amount of
+light from the far side would bias an ordinary expected depth. The colors
+are composited DC. As in the photographic path, zero support means a
+one-sided silhouette bound. Do not treat those rows as measured skin.
+
+The archive also includes `geometry` (the visibility fingerprint of the
+cameras, training indices and splat geometry) and `views_used`. Measure
+again after moving, changing or refining the bundle. Check the result on
+views kept out of training. This method cannot recover unsupported anatomy
+or separate transparent layers.
+
+## Opaque capture controls
+
+For a subject with paired original and composited frames, `refine
+--opaque-edges --photos originals.npy` estimates the directional color of
+exposed splats from their opaque interior observations, then optimizes
+coverage with the paired mattes. Use a measured background and matching
+frame order. Choose the transmission mode separately for strands.
+
+During `closeup`, `--color-still ID` also transfers registered color inside
+the reliable mask of that still. Repeat for other calibrated IDs only where
+the video lacks reliable color. The default keeps the broad video color.
+Inspect the preview targets and render the output from multiple angles.
+
+## How the photographic measurement works
 
 1. Every third pixel is followed into eight nearby photographs. It gets the depth on
    which they agree.
