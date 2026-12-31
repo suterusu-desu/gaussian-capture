@@ -4,7 +4,24 @@ import numpy as np
 import pytest
 import torch
 
-from gaussian_capture.opaque import diffuse_fit, opaque_rim
+from gaussian_capture.opaque import condition_detail, diffuse_fit, opaque_rim
+
+
+def test_color_finish_distinguishes_hidden_from_unsupported():
+    # A hidden lobe has no silhouette evidence. A repeatedly visible edge
+    # with no opaque interior cannot justify directional extrapolation.
+    field = [None] * 4 + [torch.rand(3, 3), torch.ones(3, 15, 3)]
+    gram = torch.zeros(3, 4, 4)
+    gram[2, 0, 0] = 1
+    rhs = torch.zeros(3, 4, 3)
+    rhs[2, 0] = 0.7
+    area = torch.tensor([[0.0, 0.0], [2.0, 2.0], [4.0, 2.0]])
+    result = condition_detail(field, area, gram, rhs)
+    assert torch.equal(result[4][:2], field[4][:2])
+    assert torch.equal(result[5][0], field[5][0])
+    assert not result[5][1:].any()
+    torch.testing.assert_close(result[4][2], torch.full((3,), 0.7))
+    assert len(condition_detail(field[:5], area, gram, rhs)) == 5
 
 
 def test_ridge_keeps_constant_and_correct_real_basis_signs():

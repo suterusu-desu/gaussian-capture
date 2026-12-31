@@ -94,3 +94,167 @@ def opaque_rim(field, pair, cameras, lenses, target, background):
     low = torch.zeros_like(h)
     low[:, :3] = sh
     return [*field[:4], rgb, torch.lerp(h, low, blend[:, None, None])]
+
+
+def condition_detail(field, area, gram, rhs):
+    """Condition exposed colors without changing a single footprint or row.
+
+    When no interior ray supports the lobe, keep its DC and damp angular
+    extrapolation. Fully hidden splats have zero measured exposure.
+    """
+    fraction = area[:, 1] / area[:, 0].clamp_min(1e-7)
+    amount = ((fraction - 0.06) / 0.28).clamp(0, 1)
+    confidence = (gram[:, 0, 0] / 0.75).clamp(0, 1)
+    color, low = diffuse_fit(gram, rhs)
+    rgb = torch.lerp(field[4], color, (amount * confidence)[:, None])
+    result = [*field[:4], rgb]
+    if len(field) > 5:
+        fit = torch.zeros_like(field[5])
+        fit[:, :3] = low * confidence[:, None, None]
+        result.append(torch.lerp(field[5], fit, amount[:, None, None]))
+    return result
+
+
+def angular_color(field, reference, cameras, lenses, pair, background, steps):
+    """Fit broad color through a placed still and the original training orbit.
+
+    The high-frequency ownership mask of closeup must not cut holes in a
+    low-frequency color target. The soft, pooled error averages over detail
+    shifts. Keep all geometric parameters and DC fixed.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from .cutout import coverage
+    from .freespace import _draw_freespace
+    from .losses import at_rate, make_optimizer
+
+    def cast(value):
+        return torch.as_tensor(value, dtype=field[0].dtype, device=field[0].device)
+
+    width, height = reference.resolution
+    scale = min(1, 1024 / max(width, height))
+    size = (round(width * scale), round(height * scale))
+    if min(size) < 16:
+        raise ValueError("Still too small to measure broad color")
+    k = cast(reference.K.copy())
+    k[0] *= size[0] / width
+    k[1] *= size[1] / height
+    with Image.open(reference.image) as photo:
+        raw = np.array(photo.convert("RGB").resize(size, Image.Resampling.LANCZOS))
+    target = cast(raw) / 255
+    inside = cast(coverage(raw)[0]) > 0.98
+    valid = 1 - F.max_pool2d((~inside).float()[None, None], 15, 1, 7)[0, 0]
+    h = field[-1].detach().clone()
+    opt = make_optimizer([(h, 0.0035)])
+    data = [*field[:-1], h]
+    rng = np.random.default_rng(104)
+    ids = np.asarray(list(pair.indices))
+    dims = (pair.frames.shape[2], pair.frames.shape[1])
+    w = cast(reference.W.copy())
+    for i in range(steps):
+        opt.zero_grad(set_to_none=True)
+        at_rate(opt, 0.1 + 0.9 * np.cos(0.5 * np.pi * i / steps) ** 2)
+        pred, a = _draw_freespace(data, w, k, background, res=size, with_alpha=True)
+        error = (pred - target) * valid[:, :, None] * (a.detach() > 0.995)
+        mean = F.avg_pool2d(error.permute(2, 0, 1), 5, 1, 2)
+        (mean.square() + 0.0001).sqrt().mean().backward()
+        if i == 0:
+            if not (valid.bool() & (a[..., 0] > 0.995)).any():
+                raise ValueError("Still has no opaque overlap")
+            active = h.grad.abs().sum((1, 2)) > 1e-12
+        j = int(rng.choice(ids))
+        video, alpha = _draw_freespace(
+            data,
+            cameras[j],
+            lenses[j],
+            background,
+            res=dims,
+            with_alpha=True,
+        )
+        photo = pair.frames[pair.indices[j]].float() / 255
+        miss = ((video - photo).square() + 0.0001).sqrt()
+        (1.5 * (miss * (alpha.detach() > 0.995)).mean()).backward()
+        h.grad.mul_(active[:, None, None])
+        opt.step()
+    return [*field[:-1], h.detach()]
+
+
+def balance(
+    source,
+    targets,
+    photos,
+    background,
+    out,
+    *,
+    still=None,
+    steps=360,
+    device="cuda",
+    export_ply=True,
+):
+    """A color-only pass for an opaque scene after detail optimization."""
+    from pathlib import Path
+
+    import numpy as np
+
+    from .backing import PhotographicBacking
+    from .bundle import read_bundle
+    from .raster import ensure_gsplat
+    from .refine import write_refinement
+    from .visibility import fingerprint, observation_ids
+
+    if Path(out).exists():
+        raise FileExistsError("Use a new bundle path")
+    b = read_bundle(source)
+    if b.sh_degree not in (0, 3) or not all(
+        np.isfinite(x).all() for x in b.splats.values()
+    ):
+        raise ValueError("Expected finite DC or degree-three splats")
+    if still is not None:
+        reference = next((v for v in b.stills if v.id == still), None)
+        if reference is None or not b.sh_degree or steps < 1:
+            raise ValueError("Supply a registered still, SH and positive steps")
+    frames = np.load(targets, mmap_mode="r", allow_pickle=False)
+    width, height = b.resolution
+    if frames.shape != (b.num_views, height, width, 3) or frames.dtype != np.uint8:
+        raise ValueError("Expected aligned composited RGB uint8 frames")
+    if np.shape(background) != (3,) or not all(0 <= v <= 1 for v in background):
+        raise ValueError("Expected RGB background in [0,1]")
+
+    def cast(value):
+        return torch.as_tensor(value, dtype=torch.float32, device=device)
+
+    names = "xqsocH" if b.sh_degree else "xqsoc"
+    fields = [cast(b.splats[key]) for key in names]
+    pair = PhotographicBacking(
+        np.load(photos, mmap_mode="r", allow_pickle=False),
+        frames.shape,
+        observation_ids(b),
+        device,
+    )
+    w, k, bg = cast(b.W), cast(b.K), cast(background)
+    stats = edge_statistics(
+        fields,
+        pair,
+        w,
+        k,
+        lambda j: cast(np.array(frames[j])) / 255,
+        bg,
+        ensure_gsplat()[0],
+    )
+    result = condition_detail(fields, *stats)
+    del stats
+    if still is not None:
+        result = angular_color(result, reference, w, k, pair, bg, steps)
+    splats = dict(b.splats)
+    for key, value in zip(names[4:], result[4:], strict=True):
+        if not torch.isfinite(value).all():
+            raise ValueError("Non-finite balanced colors")
+        splats[key] = value.cpu().numpy()
+    meta = dict(b.manifest.get("metadata", {}))
+    meta["balance"] = {
+        "geometry": fingerprint(b),
+        "still": still,
+        "steps": steps if still else 0,
+    }
+    return write_refinement(b, out, splats, meta, export_ply)

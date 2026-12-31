@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import binary_opening, distance_transform_edt, label
 
 from .surface import Surface, _smooth, beside_jump, crossings, fuse, limits
 from .visibility import fingerprint, observation_ids
@@ -52,8 +52,35 @@ def training_views(bundle, maximum):
     return ids[np.arange(count) * len(ids) // count]
 
 
+def outline_lines(inside, count=128):
+    """Supporting lines of the principal component at half opacity.
+
+    Pixel centres are at half integers. The half-pixel shift estimates the
+    boundary between foreground and background. Omit lines cut by the frame.
+    """
+    components, total = label(binary_opening(inside))
+    if not total:
+        raise ValueError("No connected opaque silhouette")
+    largest = np.bincount(components.ravel())[1:].argmax() + 1
+    mask = components == largest
+    rows = np.flatnonzero(mask.any(1))
+    x = np.r_[mask.argmax(1)[rows], mask.shape[1] - 1 - mask[:, ::-1].argmax(1)[rows]]
+    xy = np.column_stack((x, np.tile(rows, 2))) + 0.5
+    angle = np.arange(count) * (2 * np.pi / count)
+    normal = np.column_stack((np.cos(angle), np.sin(angle)))
+    projection = normal @ xy.T
+    extent = projection.max(1) + 0.5
+    touch = xy[projection.argmax(1)]
+    clipped = ((touch < 1) | (touch > np.array(mask.shape[::-1]) - 1)).any(1)
+    lines = np.column_stack((normal, -extent))
+    lines[clipped] = 0
+    return lines
+
+
 @torch.no_grad()
-def measure(bundle, *, voxel=0.8, maximum=128, device="cuda", rasterize=None):
+def measure(
+    bundle, *, voxel=0.8, maximum=128, device="cuda", rasterize=None, outlines=None
+):
     """Use the same footprint and transmittance as the RGB renderer.
 
     Neither the input photographs, any earlier surface nor the sparse
@@ -104,7 +131,10 @@ def measure(bundle, *, voxel=0.8, maximum=128, device="cuda", rasterize=None):
             layer = depth_layer(image[0], coverage, start, step, voxel)
             if not (coverage >= 0.5).any():
                 raise ValueError("Empty training view")
-            outside = distance_transform_edt((coverage < 0.5).cpu().numpy())
+            inside = (coverage >= 0.5).cpu().numpy()
+            if outlines is not None:
+                outlines.append(outline_lines(inside))
+            outside = distance_transform_edt(~inside)
             yield view, k[j], *layer, cast(outside)
 
     volume, bound, start, step = fuse(
@@ -125,6 +155,12 @@ def write_surface(source, out, *, maximum=128, **options):
     from .bundle import read_bundle
 
     b = read_bundle(source)
-    surface = measure(b, maximum=maximum, **options)
-    surface.save(out, geometry=fingerprint(b), views_used=training_views(b, maximum))
+    outlines = []
+    surface = measure(b, maximum=maximum, outlines=outlines, **options)
+    surface.save(
+        out,
+        geometry=fingerprint(b),
+        views_used=training_views(b, maximum),
+        outlines=outlines,
+    )
     return surface

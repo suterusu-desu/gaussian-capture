@@ -71,3 +71,15 @@ def test_fuse_uses_rendered_layer_and_never_queries_reserved_cameras():
     b.splits["train"].append(1)
     with pytest.raises(ValueError, match="overlap"):
         training_views(b, 5)
+
+
+def test_outline_reports_tangent_lines_without_floating_specks_or_border():
+    from gaussian_capture.splat_surface import outline_lines
+
+    mask = np.zeros((24, 40), bool)
+    mask[3:21, 5:36] = True
+    mask[1, 2] = True
+    lines = outline_lines(mask, 4)
+    np.testing.assert_allclose(lines[:, 2], [-36, -21, 5, 3], atol=1e-6)
+    mask[:4, 5:36] = True
+    np.testing.assert_array_equal(outline_lines(mask, 4)[3], 0)

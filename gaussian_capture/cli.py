@@ -75,6 +75,17 @@ def main(argv: list[str] | None = None) -> int:
     p_turn.add_argument("--tags", nargs="*", default=[])
     p_turn.add_argument("--device", default="cuda")
 
+    p_balance = sub.add_parser("balance", help="Refit opaque outline and still color at fixed geometry")
+    p_balance.add_argument("bundle", type=Path)
+    p_balance.add_argument("targets", type=Path, help="Composited RGB .npy stack")
+    p_balance.add_argument("--photos", type=Path, required=True, help="Original RGB .npy stack")
+    p_balance.add_argument("--background", nargs=3, type=float, required=True)
+    p_balance.add_argument("--color-still", help="Registered still ID for broad angular color")
+    p_balance.add_argument("--steps", type=int, default=360, help="Angular training steps with a still")
+    p_balance.add_argument("--out", type=Path, required=True)
+    p_balance.add_argument("--no-ply", action="store_true")
+    p_balance.add_argument("--device", default="cuda")
+
     p_pol = sub.add_parser(
         "refine", help="Refine a bundle against native targets at fixed calibration"
     )
@@ -693,6 +704,15 @@ def main(argv: list[str] | None = None) -> int:
 
         options = {k: v for k, v in vars(args).items() if k != "cmd"}
         print("Wrote", render_views(options.pop("bundle"), options.pop("out"), **options))
+        return 0
+    if args.cmd == "balance":
+        from .opaque import balance
+
+        out = balance(
+            args.bundle, args.targets, args.photos, args.background, args.out,
+            still=args.color_still, steps=args.steps, device=args.device, export_ply=not args.no_ply,
+        )
+        print("Wrote", out)
         return 0
     if args.cmd == "refine":
         from .refine import refine_bundle

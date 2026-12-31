@@ -63,12 +63,16 @@ class Surface:
     def take(self, keep) -> Surface:
         return Surface(*(value[keep] for value in vars(self).values()))
 
-    def save(self, path, *, geometry=None, views_used=None):
+    def save(self, path, *, geometry=None, views_used=None, outlines=None):
         source = {}
         if geometry is not None or views_used is not None:
             if geometry is None or views_used is None:
                 raise ValueError("Supply both the volume fingerprint and its view IDs")
             source = {"geometry": geometry, "views_used": views_used}
+        if outlines is not None:
+            if views_used is None or len(views_used) != len(outlines):
+                raise ValueError("Supply one outline per training view")
+            source["outline_lines"] = np.asarray(outlines, dtype="f4")
         with Path(path).open("xb") as stream:
             np.savez_compressed(
                 stream,

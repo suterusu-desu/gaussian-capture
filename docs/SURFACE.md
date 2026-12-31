@@ -51,6 +51,29 @@ the reliable mask of that still. Repeat for other calibrated IDs only where
 the video lacks reliable color. The default keeps the broad video color.
 Inspect the preview targets and render the output from multiple angles.
 
+If the detail pass reintroduced directional glare along the outline, run
+the following color-only pass on the resulting calibrated bundle.
+
+```sh
+gaussian-capture balance detailed matte.npy --photos originals.npy --background 0.1 0.1 0.1 --color-still overhead --out balanced
+```
+
+Replace the background with the actual RGB used for compositing.
+Positions, axes, scales and opacity stay fixed. An unsupported exposed
+lobe loses directional color while retaining its constant term. Omit
+`--color-still` for outline conditioning alone. With a registered neutral
+still ID, the second step fits broad directional color inside the opaque
+overlap, constrained by the original training orbit. This step needs
+degree-three SH. It does not extend the texture ownership mask or move
+geometry to match a still. Check intermediate angles and keep a separate
+comparison against the original field.
+
+Splat depth archives also carry `outline_lines` in training camera order.
+These are image-space supporting lines of the largest connected foreground
+at half opacity. The negative half-plane contains the subject. A zero row
+means the frame clips that observation. These tangencies describe convex
+extrema and cannot recover concavities.
+
 ## How the photographic measurement works
 
 1. Every third pixel is followed into eight nearby photographs. It gets the depth on

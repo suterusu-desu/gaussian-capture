@@ -548,6 +548,11 @@ def refine_bundle(
         meta["elevation_weight"] = kwargs["elevation"]
     if kwargs.get("crossing") is not None:
         meta["crossing"] = kwargs["crossing"]
+    return write_refinement(b, out, splats, meta, export_ply)
+
+
+def write_refinement(b, out, splats, meta, export_ply):
+    """Retain the calibrated sensors, world orientation and untouched splits."""
     dest = write_bundle(
         out,
         W=b.W,
@@ -556,6 +561,7 @@ def refine_bundle(
         resolution=b.resolution,
         units=b.manifest["units"],
         axes=b.manifest["axes"],
+        world_up=b.world_up,
         points_mm=b.points_mm,
         colors_u8=b.colors_u8,
         frame_paths=[p.resolve() for p in b.frame_paths],
