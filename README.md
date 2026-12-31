@@ -132,6 +132,34 @@ optional screen-space prefilter of unresolved edge-on sheets, see
 [footprint.py](gaussian_capture/footprint.py). Use the filtered covariance
 only for that draw. Never serialize it as world geometry.
 
+### Signed feature images on CPU
+
+For a multi-view fit, accumulate visible coverage and signed changes in one
+pass. Use the same posed geometry, filter and opacity for the change and
+its control. `eligible` is a length-N Boolean mask and `delta` has shape
+N×S×3 for S nonzero strengths. Set attributes to zero on ineligible
+primitives so they still attenuate the layers behind them.
+
+```python
+import numpy as np
+from gaussian_capture.contributions import PinholeTrace
+
+local = K.copy()
+local[:2, 2] -= [left, top]
+trace = PinholeTrace(x, q, s, opacity, W, local, eps2d=variance)
+attrs = np.column_stack((eligible, delta.reshape(len(x), -1)))
+attrs[~eligible] = 0
+image = trace.composite_image(attrs, width, height)
+coverage = image[..., 0]
+change = image[..., 1:].reshape(height, width, -1, 3)
+```
+
+Use the same crop intrinsics for any subsequent projection. Each channel
+is a sum of transmittance × alpha × attribute, so the signed change already
+includes coverage. No background, colour clamp or opacity division is applied.
+Check individual rays with `trace.pixel(x, y).composite(attrs)`. Install the
+`align` extra to compile the shared CPU scan for large images.
+
 ## Casting shadows
 
 [Scene](gaussian_capture/relight/occlusion.py) combines opaque triangles

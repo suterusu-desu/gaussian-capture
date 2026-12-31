@@ -211,6 +211,49 @@ class PinholeTrace:
         radius = math.sqrt(2 * math.log(255)) + 1e-3
         self._bound = radius * np.sqrt(xx), radius * np.sqrt(yy)
 
+    def _scan_fields(self, features):
+        """The same projection, clipping and stable order for all attributes."""
+        return (
+            self._depth,
+            self._uv,
+            np.column_stack(self._conic).astype(np.float64),
+            self._opacity,
+            features[self._ids],
+            np.argsort(self._depth, kind="stable"),
+        )
+
+    def composite_image(self, features, width: int, height: int) -> np.ndarray:
+        """Sum T × alpha × signed N×C features into a float32 H×W×C image.
+
+        Use intrinsics relative to the top left of this window. This is the
+        forward operation of pixel(x, y).composite(features) on black, with
+        no shading, clipping of attributes or division by opacity. Keep all
+        occluders in the trace, including those with zero features. An all-ones
+        column returns visible opacity. Install the align extra for CPU JIT.
+        """
+        from ._observations import _kernel
+
+        width, height = operator.index(width), operator.index(height)
+        if min(width, height) <= 0:
+            raise ValueError("Image dimensions must be positive")
+        data = np.asarray(features)
+        if (
+            data.ndim != 2
+            or data.shape[0] != self.count
+            or data.shape[1] < 1
+            or data.dtype.kind not in "fiub"
+        ):
+            raise ValueError("Expected one real feature vector per input primitive")
+        with np.errstate(over="ignore"):
+            data = data.astype(np.float32, copy=False)
+        if not np.isfinite(data).all():
+            raise ValueError("Features must be finite in float32")
+        if not len(self._ids):
+            return np.zeros((height, width, data.shape[1]), np.float32)
+        probes = np.empty((height, width, 0), np.float32)
+        image, _, _, _ = _kernel()(*self._scan_fields(data), probes, None, None)
+        return image[..., :-1]
+
     def pixel(self, x: int, y: int) -> PixelContributions:
         """Return the contributing primitives at zero-based integer pixel (x,y)."""
         x, y = operator.index(x), operator.index(y)

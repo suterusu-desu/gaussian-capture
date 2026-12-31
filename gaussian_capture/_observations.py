@@ -26,7 +26,7 @@ class Observation:
     opacity_gradient: np.ndarray | None
 
 
-def _scan(depth, uv, conic, opacity, rgb, order, probes, full, target):
+def _scan(depth, uv, conic, opacity, features, order, probes, full, target):
     """Scan the exact 1/255 ellipse, accumulating votes *after* occlusion.
 
     Kept scalar for the optional CPU compiler. A negative transmission marks
@@ -34,7 +34,12 @@ def _scan(depth, uv, conic, opacity, rgb, order, probes, full, target):
     """
     height, width, channels = probes.shape
     trans = np.ones((height, width), np.float32)
-    image = np.zeros((height, width, 4), np.float32)
+    # The final channel is always the unnormalised depth moment. RGB
+    # observers keep their four-plane layout, including the gradient pass.
+    count = features.shape[1]
+    if target is not None and count != 3:
+        raise ValueError("The opacity objective requires RGB")
+    image = np.zeros((height, width, count + 1), np.float32)
     votes = np.zeros((len(depth), channels), np.float32)
     change = np.zeros(len(depth), np.float32)
     for i in order:
@@ -69,16 +74,16 @@ def _scan(depth, uv, conic, opacity, rgb, order, probes, full, target):
                     continue
                 trans[row, col] = left
                 weight = t * alpha
-                for channel in range(3):
+                for channel in range(count):
                     if target is not None and alpha < 0.999:
                         # d(pixel) / d(log opacity). Subtract the front prefix
                         # to recover the actual tail, including the background.
                         value = full[row, col, channel]
                         tail = value - image[row, col, channel]
-                        delta = (t * rgb[i, channel] - tail) * alpha / (1 - alpha)
+                        delta = (t * features[i, channel] - tail) * alpha / (1 - alpha)
                         change[i] += delta * (value - target[row, col, channel])
-                    image[row, col, channel] += weight * rgb[i, channel]
-                image[row, col, 3] += weight * depth[i]
+                    image[row, col, channel] += weight * features[i, channel]
+                image[row, col, count] += weight * depth[i]
                 for channel in range(channels):
                     votes[i, channel] += weight * probes[row, col, channel]
     return image, 1.0 - np.abs(trans), votes, change
@@ -105,15 +110,7 @@ class _Projection(PinholeTrace):
             basis = _real_harmonics(self._rays.astype(float), degree)
             color[self._ids] += np.einsum("nk,nkc->nc", basis, cloud["H"][self._ids])
         np.maximum(color, 0, out=color)
-        fields = (
-            self._depth,
-            self._uv,
-            np.column_stack(self._conic).astype(np.float64),
-            self._opacity,
-            color[self._ids],
-            np.argsort(self._depth, kind="stable"),
-        )
-        return color, fields
+        return color, self._scan_fields(color)
 
     def draw(self, cloud, probes, background, target):
         height, width, channels = probes.shape

@@ -104,6 +104,67 @@ def test_ties_and_scalar_opacity_column():
     assert PinholeTrace(**g).pixel(8, 7).indices.tolist() == [0, 1]
 
 
+@pytest.mark.parametrize("aa", [False, True])
+def test_signed_feature_window_matches_individual_full_sensor_rays(aa):
+    g = inputs((3.0, 1.5, 3.0, -1.0, 6.0))
+    g["means"][0, 0] = 0.31
+    g["quats"][2] = [0.86, 0.1, 0.1, -0.4]
+    g["scales"][2] = [1.6, 0.31, 0.9]
+    g["opacities"][:] = [0.8, 0.7, 0.5, 1, 0.002]
+    full = PinholeTrace(**g, antialiased=aa)
+    g["intrinsics"][:2, 2] -= [2, 4]
+    trace = PinholeTrace(**g, antialiased=aa)
+    attrs = np.random.default_rng(109).normal(size=(5, 13))
+    attrs[:, 0] = 1
+    attrs[1] = 0
+    attrs[3:] = 500
+    actual = trace.composite_image(attrs, 15, 9)
+    assert actual.shape == (9, 15, 13) and actual.dtype == np.float32
+    expected = np.array(
+        [
+            [full.pixel(x + 2, y + 4).composite(attrs) for x in range(15)]
+            for y in range(9)
+        ]
+    )
+    np.testing.assert_allclose(actual, expected, atol=5e-7, rtol=2e-5)
+    assert np.min(actual) < 0 < np.max(actual)
+    alpha = trace.composite_image(np.ones((5, 1)), 15, 9)
+    assert alpha[3, 6, 0] == pytest.approx(full.pixel(8, 7).opacity, abs=1e-6)
+    assert 0 < actual[3, 6, 0] < alpha[3, 6, 0]
+
+
+def test_forward_scan_keeps_zero_valued_occluders_and_terminates():
+    attrs = np.array([[1, -8, 10], [0, 0, 0]])
+    g = inputs()
+    trace = PinholeTrace(**g)
+    np.testing.assert_allclose(
+        trace.composite_image(attrs, 9, 8)[7, 8], [0.25, -2, 2.5]
+    )
+    g["opacities"][:] = 1
+    trace = PinholeTrace(**g)
+    assert not trace.composite_image(attrs, 9, 8)[7, 8].any()
+    trace = PinholeTrace(**inputs((-1.0, -2.0)))
+    image = trace.composite_image(attrs[:, :1], 4, 2)
+    assert image.shape == (2, 4, 1) and not image.any()
+
+
+def test_forward_scan_refuses_misaligned_or_nonfinite_attributes():
+    trace = PinholeTrace(**inputs())
+    for bad in [
+        np.zeros((1, 2)),
+        np.zeros((2, 0)),
+        np.zeros(2),
+        [[0], [np.nan]],
+        [[np.inf], [0]],
+        [[0j], [1j]],
+        [[1e50], [0]],
+    ]:
+        with pytest.raises(ValueError):
+            trace.composite_image(bad, 2, 1)
+    with pytest.raises(ValueError):
+        trace.composite_image(np.ones((2, 1)), 1, 0)
+
+
 def test_invalid_input_fails_before_attribution():
     g = inputs()
     for key, value in [
