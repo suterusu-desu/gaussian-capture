@@ -337,9 +337,12 @@ def adjust(
 
 @torch.no_grad()
 def refine_depth(grid, *, scale=1.0, iterations=4, batch=24):
-    """Settle every depth with the cameras fixed."""
+    """Settle every depth with the cameras fixed.
+
+    A grid can list more cameras than source images. The rest are targets only.
+    """
     for _ in range(iterations):
-        for part in torch.arange(len(grid.pose), device=grid.pose.device).split(batch):
+        for part in torch.arange(len(grid.pixel), device=grid.pose.device).split(batch):
             r, root, _, shift, _, rho, _, z, focal, uv = grid.residual(part)
             weight = _robust(r, scale)[1]
             slope = focal * shift[:, :, None, :2] / z - uv * shift[:, :, None, 2:] / z
@@ -375,7 +378,7 @@ def adjust_thinned(grid, every=4, **options):
 def reliability(grid, *, scale=1.0, batch=24):
     """Relative depth uncertainty (Eq. 3) and mean reprojection error in pixels of every source pixel."""
     sigma, error, count = [], [], []
-    for part in torch.arange(len(grid.pose), device=grid.pose.device).split(batch):
+    for part in torch.arange(len(grid.pixel), device=grid.pose.device).split(batch):
         r, root, _, shift, _, rho, _, z, focal, uv = grid.residual(part)
         weight = _robust(r, scale)[1]
         slope = focal * shift[:, :, None, :2] / z - uv * shift[:, :, None, 2:] / z

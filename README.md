@@ -74,6 +74,9 @@ paths, register original photographs or remove pale backing trapped in
 fine strands. Its optional [detail pass](docs/ALIGNMENT.md#streaks-at-higher-magnification)
 uses those images to test thin streaks before changing the 3D field.
 
+To fit a mesh, [measure the surface](docs/SURFACE.md) with `gaussian-capture
+surface` instead of reading depth from the splats.
+
 ## Reconstructing fine detail
 
 Use full-resolution, synchronized stacks. The commands below use three aligned

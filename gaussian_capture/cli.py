@@ -109,6 +109,21 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--focal", type=float, default=2200.0)
     p_reg.add_argument("--device", default="cuda")
 
+    p_surf = sub.add_parser(
+        "surface", help="Measure the surface of a calibrated capture from its frames"
+    )
+    p_surf.add_argument("capture", type=Path, help="Bundle or registered scene.npz")
+    p_surf.add_argument(
+        "images",
+        nargs="*",
+        type=Path,
+        help="Frames in camera order. Optional for a bundle with saved frames",
+    )
+    p_surf.add_argument("--out", required=True, type=Path)
+    p_surf.add_argument("--voxel", type=float, default=0.8, help="In capture units")
+    p_surf.add_argument("--stride", type=int, default=3, help="Pixel spacing")
+    p_surf.add_argument("--device", default="cuda")
+
     p_align = sub.add_parser(
         "align", help="Refine crossing camera paths and register independent stills"
     )
@@ -472,6 +487,28 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Registered {len(scene['W'])} cameras from {len(scene['take_names'])} takes"
         )
+        return 0
+    if args.cmd == "surface":
+        import numpy as np
+
+        from .reconstruct import _load_clips
+        from .surface import measure_capture
+
+        if args.out.suffix.lower() != ".npz" or args.out.exists():
+            parser.error("Use a new .npz path for the measured surface")
+        images = None
+        if args.images:
+            images = np.concatenate(list(_load_clips(args.images, ()).values()))
+        result = measure_capture(
+            args.capture,
+            images,
+            voxel=args.voxel,
+            stride=args.stride,
+            device=args.device,
+            say=lambda *text: print("surface", *text, flush=True),
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        result.save(args.out)
         return 0
     if args.cmd == "refine":
         from .refine import refine_bundle
