@@ -230,7 +230,7 @@ class _Allocator:
         self.guide.observe(*field[:4], w, k, image, target, votes=self.votes[take])
 
     @torch.no_grad()
-    def apply(self, params, opt, pixel, ref, glossy, first, limit):
+    def apply(self, params, opt, pixel, ref, glossy, first, limit, record=None):
         idle = self.guide.redundant(torch.ones_like(glossy), share=0.12, floor=0.018)
         span = first.exp().amax(1)
         good = (
@@ -241,11 +241,15 @@ class _Allocator:
         )
         rank = self.pull[:, 0] / self.pull[:, 1].clamp_min(1.0)
         sources = self.guide.sources(rank, int(idle.sum()), good)
-        if not len(sources):
+        if record is None and not len(sources):
             return
         dest = torch.where(idle)[0][: len(sources)]
         sizes, axes = params[2][sources].exp().sort(descending=True)
         choice = choose_axes(axes, sizes, self.votes[:, sources])[:, 0]
+        if record is not None:
+            record(self.guide, self.votes, rank, good, idle, sources, dest, choice)
+        if not len(sources):
+            return
         relocate_splats(params, opt, sources, dest, axis=choice)
         ref[dest] = params[0][dest]
         ref[sources] = params[0][sources]
@@ -280,6 +284,7 @@ def refine_cloud(
     seed=101,
     hold=None,
     device="cuda",
+    _evidence=None,
 ):
     """Optimize native RGB; paired mode accepts aligned original RGB photographs.
 
@@ -401,6 +406,11 @@ def refine_cloud(
             *params[5:],
         ]
 
+    def record(guide, *decision):
+        from .error_evidence import snapshot
+
+        _evidence.update(snapshot(guide, field()[:4], *decision))
+
     allocator = (
         _Allocator(x, labels, len(ids), error_budget, pixel, depth, seed)
         if error_budget
@@ -495,7 +505,10 @@ def refine_cloud(
             flush=True,
         )
         if allocator and ep == 1:
-            allocator.apply(params, opt, pixel, ref, glossy, first, limit)
+            allocator.apply(
+                params, opt, pixel, ref, glossy, first, limit,
+                record if _evidence is not None else None,
+            )
             allocator = None
             if hold is not None:
                 hold.forget()
@@ -517,11 +530,14 @@ def refine_bundle(
     export_ply=True,
     surface=None,
     surface_band=0.3,
+    save_error_evidence=False,
     **kwargs,
 ):
     b = read_bundle(source)
     if Path(out).exists() and (not Path(out).is_dir() or any(Path(out).iterdir())):
         raise FileExistsError("Refine into a new directory")
+    if save_error_evidence and not kwargs.get("error_budget"):
+        raise ValueError("Saving error evidence requires a positive error budget")
 
     def stack(p):
         return np.load(p, allow_pickle=False, mmap_mode="r")
@@ -531,11 +547,14 @@ def refine_bundle(
         device = kwargs.get("device", "cuda")
         hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
         hold.witness(b.W, b.K, stack(targets), kwargs["background"], ids=observation_ids(b))
+    evidence = {} if save_error_evidence else None
+    frames = stack(targets)
     splats = refine_cloud(
         b,
-        stack(targets),
+        frames,
         photos=None if photos is None else stack(photos),
         hold=hold,
+        _evidence=evidence,
         **kwargs,
     )
     meta = dict(b.manifest.get("metadata", {}))
@@ -543,6 +562,10 @@ def refine_bundle(
     stage.update(geometry=fingerprint(b), paired=photos is not None)
     if hold is not None:
         stage["surface_band"] = surface_band
+    if save_error_evidence:
+        from .error_evidence import save_evidence
+
+        stage["error_evidence"] = save_evidence(out, b, frames, splats, stage, evidence)
     meta["refinements"] = [*meta.get("refinements", []), stage]
     if kwargs.get("elevation") is not None:
         meta["elevation_weight"] = kwargs["elevation"]

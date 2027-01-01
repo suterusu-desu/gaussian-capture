@@ -52,6 +52,9 @@ def line_integral(r2, kernel="gaussian"):
 def surface_weight(z, variance, depth, spread, through, beta=0.02):
     """Attribute error to the surface a ray sees, or anywhere if it sees none (Eq. 9)."""
     wide = spread + (beta * depth).square()
+    # A fully transparent ray has no measured depth. A zero sentinel creates
+    # an infinite derivative of sqrt at zero even though its multiplier is 0.
+    wide = torch.where(through == 1, 1.0, wide)
     total = variance + wide
     near = torch.sqrt(wide / total) * torch.exp(-0.5 * (z - depth).square() / total)
     return (1.0 - through) * near + through

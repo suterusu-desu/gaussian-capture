@@ -125,6 +125,11 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Tomographic error budget, before a paired pass",
     )
+    p_pol.add_argument(
+        "--save-error-evidence",
+        action="store_true",
+        help="Retain the error field and relocation evidence from --error-budget",
+    )
     p_pol.add_argument("--crossing", type=float)
     p_pol.add_argument("--elevation-weight", type=float)
     p_pol.add_argument("--view-ratio", type=float, default=1.0)
@@ -729,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             extra=args.extra,
             error_budget=args.error_budget,
+            save_error_evidence=args.save_error_evidence,
             crossing=args.crossing,
             elevation=args.elevation_weight,
             view_ratio=args.view_ratio,

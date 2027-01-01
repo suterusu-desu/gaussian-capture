@@ -386,3 +386,201 @@ def test_points_are_spread_before_they_repeat():
     assert len(np.unique(few)) == 200 and (few >= 5000).mean() > 0.9
     many = spread_points(points[:40], 100)
     assert len(many) == 100 and len(np.unique(many)) == 40
+
+
+def test_transparent_zero_depth_has_finite_gradients():
+    # The forward projection can be finite while the backward path drops
+    # every ellipsoid that intersects even one transparent miss.
+    points = np.array([[-5.0, 0, 0], [5.0, 0, 0]])
+    volume = _volume(points)
+    W, K = _camera()
+    zero = torch.zeros(48, 48, dtype=W.dtype)
+    miss = (zero, zero, torch.ones_like(zero))
+    free = volume.render(W, K, 48)
+    gated = volume.render(W, K, 48, miss)
+    assert free.sum() > 0
+    torch.testing.assert_close(gated, free)
+    for a, b in zip(
+        torch.autograd.grad(gated.sum(), volume.parameters()),
+        torch.autograd.grad(free.sum(), volume.parameters()),
+        strict=True,
+    ):
+        assert torch.isfinite(a).all()
+        torch.testing.assert_close(a, b)
+
+
+def test_error_surface_uses_occluded_depth_moments(monkeypatch):
+    from gaussian_capture import _observations, error_surface
+
+    # The optional CPU compiler and this scalar implementation use the same scan.
+    monkeypatch.setattr(_observations, "_kernel", lambda: _observations._scan)
+    data = {
+        "centers": np.array([[0, 0, 0], [0, 0, 12]], dtype="f"),
+        "rotations": np.tile([1, 0, 0, 0], (2, 1)),
+        "scales": np.full((2, 3), 0.25),
+        "opacity": np.full(2, 0.5),
+        "filter_clip": np.array([0.15, 1.0, 5000.0]),
+    }
+    w, k = _camera(size=9, distance=100, focal=100)
+    z, var, through = error_surface(data, w.numpy(), k.numpy(), (9, 9))
+    # The first Gaussian masks half the opacity of the second.
+    np.testing.assert_allclose([z[4, 4], var[4, 4], through[4, 4]], [104, 32, 0.25])
+    np.testing.assert_array_equal([z[0, 0], var[0, 0], through[0, 0]], [0, 0, 1])
+
+
+def test_error_evidence_round_trip(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gaussian_capture import (
+        project_error,
+        read_bundle,
+        read_error_evidence,
+        validate_bundle,
+        write_bundle,
+    )
+    from gaussian_capture.cli import main
+    from gaussian_capture.refine import _Allocator
+
+    n = 12
+    count = 9
+    w, k = (
+        np.stack(items).astype("f")
+        for items in zip(
+            *[_camera(angle, size=32) for angle in np.linspace(-18, 18, count)]
+        )
+    )
+    x = np.random.default_rng(5).uniform(-9, 9, (n, 3))
+    x[-1] = [0, 0, 40]
+    initial = write_bundle(
+        tmp_path / "start",
+        W=w,
+        K=k,
+        resolution=(32, 32),
+        splats={
+            "x": x,
+            "s": np.full_like(x, 2),
+            "q": np.tile([1.0, 0, 0, 0], (n, 1)),
+            "o": np.r_[np.full(n - 1, 0.7), 1.0e-6],
+            "c": np.full_like(x, 0.2),
+        },
+        splits={"train": list(range(count - 1)), "val": [count - 1]},
+        metadata={"take_ids": [0, 0, 0, 0, 1, 1, 1, 1, 1]},
+        export_ply=False,
+    )
+    frames = np.zeros((count, 32, 32, 3), np.uint8)
+    frames[:, 12:18, 8:17] = 251
+    stack = tmp_path / "frames.npy"
+    np.save(stack, frames)
+
+    def draw(field, W, K, bg, *, res, absgrad, **kwargs):
+        xyz, q, s, opacity, c = field
+        image = _composite(xyz, q, s, opacity, c, W[None], K[None], *res, eps2d=0.15)[
+            0
+        ][0]
+        if not absgrad:
+            return image
+        means = SimpleNamespace()
+        # Only the CUDA rasterizer's gradient readout is approximated here.
+        handle = None
+
+        def capture(g):
+            means.absgrad = g[None, :, :2].abs()
+            handle.remove()
+
+        handle = xyz.register_hook(capture)
+        return image, means
+
+    monkeypatch.setattr("gaussian_capture.refine._draw_freespace", draw)
+    monkeypatch.setattr("gaussian_capture.raster.ensure_gsplat", lambda: (_composite,))
+    before = {}
+    apply = _Allocator.apply
+
+    def record(self, params, *args, **kwargs):
+        z = torch.full((32, 32), 900.0)
+        surface = (z, z * 0, z * 0)
+        with torch.no_grad():
+            for name, moments in [("free", None), ("weighted", surface)]:
+                before[name] = self.guide.volume.render(
+                    torch.tensor(w[-1]), torch.tensor(k[-1]), 32, moments
+                ).numpy()
+        before["centers"] = params[0].detach().numpy().copy()
+        before["score"] = self.guide.score.numpy().copy()
+        apply(self, params, *args, **kwargs)
+        before["after"] = params[0].detach().numpy().copy()
+
+    monkeypatch.setattr(_Allocator, "apply", record)
+    args = [
+        "refine",
+        str(initial),
+        str(stack),
+        "--bg-rgb",
+        "0",
+        "0",
+        "0",
+        "--epochs",
+        "3",
+        "--no-ply",
+        "--device",
+        "cpu",
+    ]
+    path = tmp_path / "output"
+    with pytest.raises(ValueError, match="positive error budget"):
+        main([*args, "--save-error-evidence", "--out", str(path)])
+    args.extend(["--error-budget", "24"])
+    assert main([*args, "--save-error-evidence", "--out", str(path)]) == 0
+    assert not validate_bundle(path)
+    data = read_error_evidence(path, source=initial, targets=stack)
+    assert np.array_equal(data["train"], np.arange(8))
+    assert np.array_equal(data["score"], before["score"])
+    assert np.array_equal(data["centers"], before["centers"])
+    assert data["votes"].shape == (2, n, 3)
+    assert data["votes"].sum() > 0
+    assert data["destinations"].tolist() == [n - 1]
+    changed = np.flatnonzero((before["after"] != before["centers"]).any(1))
+    assert np.array_equal(changed, np.r_[data["sources"], data["destinations"]])
+    z = np.full((32, 32), 900.0)
+    for name, moments in [("free", None), ("weighted", (z, z * 0, z * 0))]:
+        actual = project_error(data, w[-1], k[-1], z.shape, moments)
+        assert actual.max() > 0
+        np.testing.assert_array_equal(actual, before[name])
+    assert not np.array_equal(before["weighted"], before["free"])
+    from gaussian_capture import _observations, error_surface
+
+    monkeypatch.setattr(_observations, "_kernel", lambda: _observations._scan)
+    moments = error_surface(data, w[-1], k[-1], z.shape)
+    auto = project_error(data, w[-1], k[-1], z.shape, moments)
+    assert 0 < auto.sum() < before["free"].sum()
+    with pytest.raises(ValueError, match="depth"):
+        project_error(data, w[-1], k[-1], z.shape, (z * 0, z * 0, z * 0))
+
+    # The switch and different held-out pixels must not alter the capture.
+    frames[-1] = 255
+    np.save(stack, frames)
+    read_error_evidence(path, targets=stack)
+    plain = tmp_path / "plain"
+    assert main([*args, "--out", str(plain)]) == 0
+    with pytest.raises(ValueError, match="No saved"):
+        read_error_evidence(plain)
+    for key, value in read_bundle(path).splats.items():
+        np.testing.assert_array_equal(value, read_bundle(plain).splats[key])
+
+    frames[0] = 255
+    np.save(stack, frames)
+    with pytest.raises(ValueError, match="training target"):
+        read_error_evidence(path, targets=stack)
+    source = read_bundle(initial).splats
+    source["c"][0] *= 0.2
+    np.savez(initial / "splat.npz", **source)
+    with pytest.raises(ValueError, match="source mismatch"):
+        read_error_evidence(path, source=initial)
+
+    # Swapping just appearance must fail, even with an identical cloud layout.
+    splats = read_bundle(path).splats
+    splats["c"][0] *= 0.2
+    np.savez(path / "splat.npz", **splats)
+    with pytest.raises(ValueError, match="does not match"):
+        read_error_evidence(path)
+    with (path / "error-evidence.npz").open("ab") as f:
+        f.write(b"corrupt")
+    with pytest.raises(ValueError, match="digest"):
+        read_error_evidence(path)

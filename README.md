@@ -94,7 +94,7 @@ inputs in calibration order.
 
 ```sh
 gaussian-capture reconstruct photos.npy --scene scene.npz --mattes targets.npy --hull --bg 0.8 --bg-rgb 0.1 0.1 0.1 --growth-steps 4200 --directional --crossing 0.15 --sh-epochs 10 --view-ratio 0.2 --out coarse
-gaussian-capture refine coarse targets.npy --bg-rgb 0.1 0.1 0.1 --extra 30000 --error-budget 40000 --crossing 0.15 --view-ratio 0.2 --out detail
+gaussian-capture refine coarse targets.npy --bg-rgb 0.1 0.1 0.1 --extra 30000 --error-budget 40000 --save-error-evidence --crossing 0.15 --view-ratio 0.2 --out detail
 gaussian-capture refine detail targets.npy --bg-rgb 0.1 0.1 0.1 --photos photos.npy --out fine
 gaussian-capture validate fine
 gaussian-capture observe fine photos.npy observations.npz --lines
@@ -114,6 +114,40 @@ uniform epochs. Run this before a paired pass. The paired pass checks
 unsupported material against exterior rays and measures transmission on
 both plates. A misregistered matte can damage detail, so inspect motion
 against both backings before choosing a stage.
+
+To inspect where capacity went, `--save-error-evidence` retains the field
+at the end of the two uniform epochs in `detail/error-evidence.npz`.
+The switch requires a positive error budget. Keep the allocating bundle.
+A later stage can inherit its geometry while changing its image errors.
+
+```python
+from gaussian_capture import error_surface, read_bundle, read_error_evidence, project_error
+
+b = read_bundle("detail")
+e = read_error_evidence("detail", source="coarse", targets="targets.npy")
+i = b.splits["val"][0]  # use a reserved camera when available
+camera = b.W[i], b.K[i], b.resolution[::-1]
+free = project_error(e, *camera)
+weighted = project_error(e, *camera, surface=error_surface(e, *camera))
+print(len(e["sources"]), "relocations")
+```
+
+The `error_surface` function composites the pre-relocation splats at the
+chosen resolution. Install `align` to accelerate it. You can instead supply
+`surface=(mean_z, variance_z, transmittance)` from another renderer using
+the same camera, pixel grid and bundle units. The CPU replay
+integrates the saved ellipsoids without fitting. Compare both projections
+with measured error in a reserved view. The field cannot distinguish a
+missing surface from an extra one or resolve depth without parallax.
+
+The reader checks the archive digest, refinement settings and output.
+The optional input paths also verify geometry, radiance, calibration,
+training split and training pixels. `centers`, `rotations`, `scales` and
+`opacity` describe splat rows just before relocation. `score`, `weight`,
+`seen` (projected footprint count), `impact`, `gradient` and per-take
+`votes` accumulated while the model was changing. `sources`,
+`destinations` and `axes` record actual moves, possibly none. The
+saved field predates later epochs and is not a final quality score.
 
 If dense stacks remain opaque at shallow angles, repeat the paired pass
 on its output with `--transmission`. This compares the ray's optical
