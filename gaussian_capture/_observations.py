@@ -26,7 +26,10 @@ class Observation:
     opacity_gradient: np.ndarray | None
 
 
-def _scan(depth, uv, conic, opacity, features, order, probes, full, target):
+def _scan(
+    depth, uv, conic, opacity, features, order, probes, full, target,
+    selected=None, cursor=None, indices=None, values=None,
+):
     """Scan the exact 1/255 ellipse, accumulating votes *after* occlusion.
 
     Kept scalar for the optional CPU compiler. A negative transmission marks
@@ -74,6 +77,14 @@ def _scan(depth, uv, conic, opacity, features, order, probes, full, target):
                     continue
                 trans[row, col] = left
                 weight = t * alpha
+                if selected is not None and cursor is not None:
+                    row_id = selected[row, col]
+                    if row_id >= 0:
+                        offset = cursor[row_id]
+                        if indices is not None and values is not None:
+                            indices[offset] = i
+                            values[offset] = weight
+                        cursor[row_id] += 1
                 for channel in range(count):
                     if target is not None and alpha < 0.999:
                         # d(pixel) / d(log opacity). Subtract the front prefix

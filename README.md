@@ -184,6 +184,12 @@ trace = PinholeTrace(x, q, s, opacity, W, local, eps2d=variance)
 attrs = np.column_stack((eligible, delta.reshape(len(x), -1)))
 attrs[~eligible] = 0
 image = trace.composite_image(attrs, width, height)
+# Reuse the identical visibility for many objectives or an image residual.
+mask = image[..., 0] > 0
+B = trace.pixel_operator(mask)
+selected = B @ attrs  # rows follow image[mask], including empty pixels
+opacity = B.sum(axis=1).A1
+# B.T @ residual returns each primitive's share of a selected-pixel gradient.
 coverage = image[..., 0]
 change = image[..., 1:].reshape(height, width, -1, 3)
 ```

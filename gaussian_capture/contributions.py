@@ -254,6 +254,43 @@ class PinholeTrace:
         image, _, _, _ = _kernel()(*self._scan_fields(data), probes, None, None)
         return image[..., :-1]
 
+    def pixel_operator(self, mask: np.ndarray):
+        """Sparse front-to-back weights for selected pixels in row-major order.
+
+        Returns a SciPy CSR matrix with one column per input primitive. Raw
+        row sums give visible opacity. Empty rays remain empty. Use @ for
+        signed feature images and .T @ for their exact fixed-view adjoint.
+        The mask selects output rays only. Every occluder remains in the scan.
+        """
+        from scipy.sparse import csr_matrix
+
+        from ._observations import _kernel
+
+        mask = np.asarray(mask)
+        if mask.ndim != 2 or mask.dtype != bool or not mask.size:
+            raise ValueError("Expected a nonempty 2D boolean pixel mask")
+        rows = np.count_nonzero(mask)
+        shape = (rows, self.count)
+        if not rows or not len(self._ids):
+            return csr_matrix(shape, dtype=np.float32)
+        selected = np.full(mask.shape, -1, np.int64)
+        selected[mask] = np.arange(rows)
+        args = self._scan_fields(np.empty((self.count, 0), np.float32))
+        probes = np.empty((*mask.shape, 0), np.float32)
+        # Two identical scans bound storage by the actual selected footprint.
+        # Share clipping, depth ties and early termination with composite_image.
+        ptr = np.zeros(rows + 1, np.int64)
+        scan = _kernel()
+        scan(*args, probes, None, None, selected, ptr[1:])
+        np.cumsum(ptr, out=ptr)
+        cursor = ptr[:-1].copy()
+        ids = np.empty(ptr[-1], np.int64)
+        weights = np.empty(ptr[-1], np.float32)
+        scan(*args, probes, None, None, selected, cursor, ids, weights)
+        if not np.array_equal(cursor, ptr[1:]):
+            raise RuntimeError("Inconsistent contribution scan")
+        return csr_matrix((weights, self._ids[ids], ptr), shape=shape)
+
     def pixel(self, x: int, y: int) -> PixelContributions:
         """Return the contributing primitives at zero-based integer pixel (x,y)."""
         x, y = operator.index(x), operator.index(y)
