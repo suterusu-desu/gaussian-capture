@@ -920,7 +920,7 @@ def tables(
     K = torch.eye(3, dtype=W.dtype, device=W.device).repeat(len(W), 1, 1)
     K[:, 0, 0] = K[:, 1, 1] = focal
     K[:, :2, 2] = grid.center
-    sigma, error, count = reliability(grid)
+    sigma, error, count, energy = reliability(grid, with_energy=True)
     good = views.valid & (count >= 3) & (error < 2.4)
     quality = take_quality(grid)
     registered = quality[:, 0] >= 100
@@ -960,6 +960,12 @@ def tables(
         raise ValueError(
             "Insufficient reliable seed points within the specified radius"
         )
+    from .dense_evidence import record
+
+    record(
+        scene, views.valid[:neutral], grid.pixel[:neutral], xyz[:neutral],
+        W[:neutral], i, j, sigma, error, count, energy,
+    )
     sweeps = {}
     for c in range(len(names), len(views.names)):
         part = slice(views.first[c], views.first[c + 1])

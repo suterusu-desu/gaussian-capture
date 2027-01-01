@@ -405,9 +405,9 @@ def adjust_thinned(grid, every=4, **options):
 
 
 @torch.no_grad()
-def reliability(grid, *, scale=1.0, batch=24):
+def reliability(grid, *, scale=1.0, batch=24, with_energy=False):
     """Relative depth uncertainty (Eq. 3) and mean reprojection error in pixels of every source pixel."""
-    sigma, error, count = [], [], []
+    sigma, error, count, energy = [], [], [], []
     for part in torch.arange(len(grid.pixel), device=grid.pose.device).split(batch):
         r, root, _, shift, _, rho, _, z, focal, uv = grid.residual(part)
         weight = _robust(r, scale)[1]
@@ -419,4 +419,9 @@ def reliability(grid, *, scale=1.0, batch=24):
         sigma.append(1.0 / (mass.clamp_min(1.0e-20).sqrt() * rho))
         error.append((miss * used).sum(1) / used.sum(1).clamp_min(1))
         count.append(used.sum(1))
-    return torch.cat(sigma), torch.cat(error), torch.cat(count)
+        if with_energy:
+            # B in DMap Appendix B. The residual already includes the
+            # anisotropic measurement information root.
+            energy.append((weight * r.square().sum(-1)).sum(1))
+    result = torch.cat(sigma), torch.cat(error), torch.cat(count)
+    return (*result, torch.cat(energy)) if with_energy else result

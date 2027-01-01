@@ -221,10 +221,12 @@ def settle(
 
 def settle_scene(scene, images, out, **options):
     """Settle a registered `scene.npz` and write it with the new cameras."""
+    from .dense_evidence import KEYS
     from .reconstruct import _load_clips
 
     with np.load(scene, allow_pickle=False) as data:
-        table = {key: data[key] for key in data.files}
+        # Per-ray BA measurements belong to the original solved cameras.
+        table = {key: data[key] for key in data.files if key not in KEYS}
     frames = np.concatenate(list(_load_clips(images, ()).values()))
     if len(frames) != len(table["W"]):
         raise ValueError("Expected one photograph per camera, in the same order")

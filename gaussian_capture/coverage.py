@@ -478,4 +478,13 @@ def audit_path(
         **kwargs,
     )
     result.summary["split"] = split
+    if not Path(source).is_dir():
+        from .dense_evidence import audit
+
+        with np.load(source, allow_pickle=False) as data:
+            measurements = audit(
+                data, result.camera_ids, points, faces, kwargs.get("backend", "auto")
+            )
+        if measurements is not None:
+            result.summary["registration"] = measurements
     return result

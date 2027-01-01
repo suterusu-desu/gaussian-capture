@@ -17,6 +17,41 @@ gaussian-capture audit scene.npz --surface registered.npz \
   --out coverage.npz --json coverage.json
 ~~~
 
+### Inspect registration against a surface
+
+New dense scenes keep the subject rays before seed filtering. The existing
+audit command groups them by original camera index in `summary.registration`.
+With a surface it casts each observed source ray to the first opaque hit.
+Positive signed depth means the surface lies farther away than the registration.
+Misses stay separate. `beyond_3sigma` counts log-depth discrepancies exceeding
+three noise-scaled deviations among `compared` rays with ≥3 observations, mean
+reprojection error below 2.4 px and positive uncertainty. This is a diagnostic.
+Camera and surface uncertainty are outside this estimate. The audit respects
+the selected source rows, but registration may already have used other views.
+
+~~~python
+import numpy as np
+from gaussian_capture.dense_evidence import read, compare_depth
+
+with np.load("scene.npz", allow_pickle=False) as scene:
+    rays = read(scene)
+    if rays is not None:
+        seed_rays = rays[scene["seed_ray"]]  # same order as scene["p"]
+        camera = rays[rays["source"] == 0]
+        print(camera[["pixel", "depth", "relative_sigma", "noise_sigma",
+                      "error_px", "observations"]])
+        # Supply camera Z at these exact continuous (x, y) pixels.
+        # delta, compared, outside = compare_depth(camera, candidate_z)
+~~~
+
+Depth uses scene units along the optical axis. `relative_sigma` is the local
+curvature estimate from [DMap](https://arxiv.org/abs/2612.35478) Eq. 3.
+`noise_sigma` uses Appendix B with β fixed to one, shrinking each ray's
+robust residual variance toward the scene estimate. No exponent is fitted.
+Zero observations means unknown even when the stored mean error is zero.
+Keep the source scene. Older plain scenes and recalibrated `settle` outputs
+have no such measurements. Splat bundles do not recreate the original rays.
+
 Use RGB uint8 frame stacks shaped (N, H, W, 3), image directories, or video files. Positional paths come first, followed by each --extra-orbits list in order. This determines the row order of cameras, photographs, mattes and any explicit split indices, even if the solver connects paths in another order. The same flag works on reconstruct.
 
 The solver tracks each path in time, samples the range of measured optical directions and aligns clips by correlating interior texture. It can retry with coarse image structure. It checks a 3D similarity across several frames, then jointly adjusts the linked cameras and depths. Candidate cross-path neighbors can reach 40° at closest approach. Include overlapping geometry and intermediate views for greater separations. A disconnected registration raises an error. A successful fit does not certify shape, lens accuracy or absence of subject motion.
