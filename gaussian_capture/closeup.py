@@ -271,20 +271,40 @@ def seen(points, views, *, reach):
     return best
 
 
+def _interior(backing, j, goal, plate, through, hold):
+    """Only replace the inherited coverage on well-supported opaque interiors."""
+    from .infill import foreground
+
+    measured, trust = backing.matte(j, goal, plate)
+    solid = foreground(measured, trust)
+    if hold is not None:
+        ignored = hold.ignored(j)
+        if ignored is not None:
+            solid = solid & ~ignored[..., None]
+    return torch.where(solid, torch.maximum(measured, through), through), solid * trust
+
+
 def etch(
     field, W, K, frames, ids, chances, views, *, bg, unit=1.0, detail=0.25, budget=1_800_000,
     steps=12000, size=1024, hold=None, seed=7, say=lambda *text: None,
-    color_views=(),
+    color_views=(), backing=None,
 ):  # fmt: skip
     """Train a field on tiles of prepared stills and on the video at once.
 
     `detail` is the wanted distance of splats in mm. The harmonics stay fixed
     except where the selected colour stills see the surface.
-    Each video frame is compared on another backdrop, seen through the field as
-    it was. On one backdrop alone, edges would take its color.
+    Each video frame is compared on another backdrop. A paired photographic
+    backing supplies opaque interior evidence even where the old field leaks.
+    At uncertain edges retain the prior coverage.
     """
     from .freespace import _draw_freespace
-    from .losses import at_rate, freespace_crit, make_optimizer, over_backdrop
+    from .losses import (
+        at_rate,
+        freespace_crit,
+        make_optimizer,
+        matte_loss,
+        over_backdrop,
+    )
 
     device = field[0].device
     h, w = frames.shape[1:3]
@@ -340,9 +360,13 @@ def etch(
         with torch.no_grad():
             through = _draw_freespace(start, *view, res=(w, h), with_alpha=True)[1]
         goal = torch.as_tensor(np.array(frames[j]), device=device).float() / 255
+        density = 0.0
+        if backing is not None:
+            through, trust = _interior(backing, j, goal, plate, through, hold)
+            density = matte_loss(alpha, through, trust)
         new = torch.as_tensor(rng.random(3), dtype=torch.float32, device=device)
         image, goal = over_backdrop(image, alpha, plate, new), over_backdrop(goal, through, plate, new)
-        far = freespace_crit(image, goal if hold is None else hold.fair(j, image, goal))
+        far = density + freespace_crit(image, goal if hold is None else hold.fair(j, image, goal))
         (near + far).backward()
         if angular is not None:
             rest[0].grad.mul_(angular[:, None, None])
@@ -363,7 +387,7 @@ def etch(
 def etch_bundle(
     source, targets, stills, out, *, background, surface=None, surface_band=0.3, unit=1.0,
     coarse=2.0, detail=0.25, budget=1_800_000, steps=12000, preview=None, device="cuda",
-    say=lambda *text: None, color_still=(),
+    say=lambda *text: None, color_still=(), photos=None,
 ):  # fmt: skip
     """Write a bundle whose skin also holds the detail of roughly placed stills."""
     from pathlib import Path
@@ -385,6 +409,13 @@ def etch_bundle(
     width, height = b.resolution
     if frames.shape != (b.num_views, height, width, 3) or frames.dtype != np.uint8:
         raise ValueError("Expected RGB uint8 frames in calibration order")
+    ids = observation_ids(b)
+    backing = None
+    if photos is not None:
+        from .backing import PhotographicBacking
+
+        raw = np.load(photos, allow_pickle=False, mmap_mode="r")
+        backing = PhotographicBacking(raw, frames.shape, ids, device)
     names = [n for n in "xqsocH" if n in b.splats]
     field = [torch.as_tensor(b.splats[n], dtype=torch.float32, device=device) for n in names]
     records = read_stills(stills)
@@ -409,16 +440,17 @@ def etch_bundle(
     hold = None
     if surface is not None:
         hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
-        hold.witness(b.W, b.K, frames, background, ids=observation_ids(b))
-    ids = observation_ids(b)
+        hold.witness(b.W, b.K, frames, background, ids=ids)
     chances = bundle_weights(b, ids)
     done = etch(
         field, b.W, b.K, frames, ids, chances / chances.sum(), views, bg=background, unit=unit,
-        detail=detail, budget=budget, steps=steps, hold=hold, say=say, color_views=color_views,
+        detail=detail, budget=budget, steps=steps, hold=hold, say=say, color_views=color_views, backing=backing,
     )  # fmt: skip
     meta = dict(b.manifest.get("metadata", {}))
     meta["closeup"] = {"stills": [r.id for r in records], "detail": detail, "coarse": coarse}
     meta["closeup"].update(color_stills=list(color_still), steps=steps, budget=budget)
+    if backing is not None:
+        meta["closeup"]["paired_interior"] = True
     kept = [
         type(r)(r.id, r.image, r.resolution, v.W.cpu().numpy(), v.K.cpu().numpy(), r.tags, r.matte, r.weight)
         for r, v in zip(records, views, strict=True)

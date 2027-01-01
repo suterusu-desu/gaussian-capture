@@ -217,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_close.add_argument("bundle", type=Path)
     p_close.add_argument("targets", type=Path, help="RGB uint8 .npy the field was trained on")
+    p_close.add_argument("--photos", type=Path, help="Original studio RGB .npy for measured interior opacity")
     p_close.add_argument("stills", type=Path, help="JSON list of stills with rough cameras")
     p_close.add_argument("--out", required=True, type=Path)
     p_close.add_argument("--background", nargs=3, type=float, required=True)

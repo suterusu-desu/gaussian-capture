@@ -51,6 +51,16 @@ the reliable mask of that still. Repeat for other calibrated IDs only where
 the video lacks reliable color. The default keeps the broad video color.
 Inspect the preview targets and render the output from multiple angles.
 
+For an opaque subject you can also pass `--photos originals.npy` to
+`closeup`. Supply the original studio RGB stack in the order of the
+composites. Only training rows are sampled. Where both backdrops indicate
+solid foreground in a 5 × 5 neighbourhood, the measured opacity can raise
+the inherited coverage used to change backgrounds. A direct opacity loss
+reinforces it. Mixed edges, unreliable pairs and disputed surface rays
+retain the previous behaviour. Without photos the reference remains the
+incoming field. Check exterior spill separately. Interior supervision
+alone can increase it.
+
 If the detail pass reintroduced directional glare along the outline, run
 the following color-only pass on the resulting calibrated bundle.
 
@@ -67,6 +77,52 @@ overlap, constrained by the original training orbit. This step needs
 degree-three SH. It does not extend the texture ownership mask or move
 geometry to match a still. Check intermediate angles and keep a separate
 comparison against the original field.
+
+### Repairing a measured gap after refinement
+
+The experimental `infill` functions operate on an existing static field.
+Use a registered surface, a densely sampled region of opaque material and
+outward normals. Keep the source triangle and barycentric coordinates of
+each sample. Supply first-hit visibility in training camera order, with
+shape `(len(ids), len(points))`. Intersect calibrated rays with the whole
+surface so occluders outside the sampled region still count.
+
+The example below uses a degree-three field. Spacing and distances are in
+the same units as the calibrated points. The footprint settings illustrate
+one overlapping layer and need review against the actual image scale.
+
+```python
+from gaussian_capture import infill, infill_refine
+
+evidence = infill.observations(
+    bundle, composites, photos, background, ids, points, normals, visible, device="cuda"
+)
+sites, distance, layer = infill.solve(evidence, spacing=spacing, spill=0.045)
+layer[2][:, :2] *= 1.55
+layer[2][:, 2] *= 1.20
+layer[3] = 1 - (1 - layer[3]).pow(1 / 1.55)
+delta = infill_refine.condition(
+    bundle, layer, allowed, composites, photos, background, ids[::2]
+)
+```
+
+The optical depth solve uses the identity
+`alpha_total = alpha_source + (1 - alpha_source) * alpha_layer`.
+This holds for coverage under interleaving. Colour depends on depth order.
+The second solve uses the sorted compositor and its gradients to measure
+what each primitive contributes. It fits low-order angular colour on the
+new rows. The `allowed` boolean vector limits which old rows may lose
+opacity. Each must also show measurable exterior contributions.
+Use an all-false vector to freeze every old row.
+
+Append `delta[k]` to the corresponding original arrays for `xqsocH` in
+order. Replace opacity at `delta["changed"]` with `delta["attenuated"]`
+after verifying the original values. Write to a new bundle. Retain the
+source digest, site indices, distances, visibility, moments, training
+order and both opacity arrays. Recompute geometry-dependent measurements
+before using the child as a new fit source. Compare both backdrops, held
+silhouettes and full-size details. Inconsistent cuts can remain ragged
+even when the interior transmittance improves.
 
 Splat depth archives also carry `outline_lines` in training camera order.
 These are image-space supporting lines of the largest connected foreground

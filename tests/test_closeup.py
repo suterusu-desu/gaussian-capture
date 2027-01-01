@@ -84,3 +84,30 @@ def test_broad_colour_needs_an_explicit_still(monkeypatch):
     assert full.target[64, 64, 0] == 140
     assert torch.equal(fine.weight, full.weight)
     assert full.weight[64, 64] > 0
+
+
+def test_change_backdrop_keeps_real_foreground_in_a_hole():
+    from types import SimpleNamespace
+
+    from gaussian_capture.backing import PhotographicBacking
+    from gaussian_capture.closeup import _interior
+    from gaussian_capture.losses import over_backdrop
+
+    # A held image with no usable border would fail plate_color if inspected.
+    raw = np.zeros((2, 32, 32, 3), dtype=np.uint8)
+    raw[1] = 210
+    raw[1, 6:26, 6:26] = [132, 105, 79]
+    bg = torch.full((3,), 40 / 255)
+    target = bg.expand(32, 32, 3).clone()
+    target[6:26, 6:26] = torch.tensor([132, 105, 79]) / 255
+    pair = PhotographicBacking(raw, raw.shape, [1], "cpu")
+    prior = torch.full((32, 32, 1), 0.32)
+    disputed = torch.zeros(32, 32, dtype=torch.bool)
+    disputed[12, 12] = True
+    hold = SimpleNamespace(ignored=lambda j: disputed)
+    coverage, weight = _interior(pair, 1, target, bg, prior, hold)
+    changed = over_backdrop(target, coverage, bg, torch.ones_like(bg))
+    assert weight[15, 15] == 1 and coverage[15, 15] == 1
+    assert torch.equal(changed[15, 15], target[15, 15])
+    for i in [0, 6, 7, 12]:
+        assert weight[i, i] == 0 and coverage[i, i] == prior[i, i]
