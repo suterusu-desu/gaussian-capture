@@ -146,3 +146,31 @@ def test_audit_reads_registered_rays_in_camera_order(tmp_path):
         for row in rows:
             assert row["beyond_3sigma"] == (row["compared"] if offset else 0)
             assert row["median_signed_depth"] == pytest.approx(offset, abs=1.0e-5)
+
+
+def test_reconstruction_carries_only_measured_ray_identity(tmp_path):
+    from gaussian_capture import read_bundle, reconstruct_bundle
+    from test_reconstruct import _stub_trainer
+
+    scene, _, _ = plane()
+    frames = tmp_path / "frames.npy"
+    np.save(frames, np.full((4, 100, 100, 3), 128, np.uint8))
+    path = tmp_path / "scene.npz"
+
+    def run(**kwargs):
+        np.savez(path, **scene)
+        return reconstruct_bundle(
+            [frames], tmp_path / "out", scene_npz=path, closed=True,
+            max_radius=None, device="cpu", trainer=_stub_trainer, **kwargs
+        )
+
+    with pytest.raises(ValueError, match="reserved"):
+        run(metadata={"dense_digest": "fake"})
+    saved = scene["dense_rays"].copy()
+    scene["dense_rays"]["depth"][1] += 2
+    with pytest.raises(ValueError, match="no longer matches"):
+        run()
+    assert not (tmp_path / "out").exists()
+    scene["dense_rays"] = saved
+    result = read_bundle(run())
+    assert result.manifest["metadata"]["dense_digest"] == str(scene["dense_digest"])

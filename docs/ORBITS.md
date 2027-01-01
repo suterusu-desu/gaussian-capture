@@ -19,7 +19,12 @@ gaussian-capture audit scene.npz --surface registered.npz \
 
 ### Inspect registration against a surface
 
-New dense scenes keep the subject rays before seed filtering. The existing
+New dense scenes keep the subject rays before seed filtering. Reconstruction
+validates them and records their `dense_digest` in bundle metadata. Keep the
+original scene alongside the bundle. This fingerprint links the ray table
+and registration arrays to the bundle but does not prove that the cameras
+or depths are correct. Older scenes without rays remain usable.
+ The existing
 audit command groups them by original camera index in `summary.registration`.
 With a surface it casts each observed source ray to the first opaque hit.
 Positive signed depth means the surface lies farther away than the registration.

@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from . import dense_evidence
 from .bundle import validate_bundle, write_bundle
 from .orbits import WORLD_UP, labels, unit_up
 
@@ -133,6 +134,9 @@ def _load_scene_npz(path: Path, expected_views: int) -> dict[str, np.ndarray]:
             )
             if key in data
         }
+        # Validate before converting scene arrays to trainer precision.
+        if dense_evidence.read(data) is not None:
+            extras["dense_digest"] = data["dense_digest"]
     if K.shape == (3, 3):
         K = np.tile(K[None], (expected_views, 1, 1))
     if W.shape != (expected_views, 4, 4) or K.shape != (expected_views, 3, 3):
@@ -310,6 +314,8 @@ def reconstruct_bundle(
     A measured `surface` of the same capture replaces the splats of the skin
     after growth, and keeps the new ones within `surface_band` of it.
     """
+    if metadata is not None and "dense_digest" in metadata:
+        raise ValueError("dense_digest is reserved for verified registration evidence")
     if surface is not None and (trainer is not None or sh_upgrader is not None):
         raise ValueError("A measured surface needs the built-in trainer")
     clips = _load_clips(sources, extra_orbits)
@@ -337,6 +343,8 @@ def reconstruct_bundle(
             pixels_per_unit=pixels_per_unit,
             seed_radius=seed_radius,
         )
+        if "dense_digest" in scene:
+            dense_evidence.read(scene)
     if "resolution" in scene and not np.array_equal(
         scene["resolution"], [width, height]
     ):
@@ -504,7 +512,7 @@ def reconstruct_bundle(
         "view_ratio": view_ratio,
         "surface_band": surface_band if hold is not None else None,
     }
-    for key in ("pixels_per_unit", "seed_radius", "focal_locked"):
+    for key in ("pixels_per_unit", "seed_radius", "focal_locked", "dense_digest"):
         if key in scene:
             meta[key] = np.asarray(scene[key]).item()
     if metadata:
