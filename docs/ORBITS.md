@@ -24,8 +24,17 @@ validates them and records their `dense_digest` in bundle metadata. Keep the
 original scene alongside the bundle. This fingerprint links the ray table
 and registration arrays to the bundle but does not prove that the cameras
 or depths are correct. Older scenes without rays remain usable.
- The existing
-audit command groups them by original camera index in `summary.registration`.
+
+For fixed, already calibrated cameras, use `surface.measure` with an ordered
+subset of training `ids`. The optional `on_depth(ids, views, grid, sigma,
+error, count, energy)` callback exposes the finest solved grid before fusion.
+Keep the full calibration in the scene and select seeds from the measured
+grid. Pass `source_ids=ids` to `dense_evidence.record` with the subset poses
+and subset-local seed indices. This records original camera numbers even
+when only part of the training set was measured. Recompute after moving
+the cameras. The surface witness in reconstruction uses training views only.
+
+The audit command groups rays by original camera index in `summary.registration`.
 With a surface it casts each observed source ray to the first opaque hit.
 Positive signed depth means the surface lies farther away than the registration.
 Misses stay separate. `beyond_3sigma` counts log-depth discrepancies exceeding

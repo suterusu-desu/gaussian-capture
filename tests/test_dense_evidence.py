@@ -9,7 +9,7 @@ import torch
 
 from gaussian_capture.cli import main
 from gaussian_capture.dense_bundle import Grid, reliability
-from gaussian_capture.dense_evidence import compare_depth, read
+from gaussian_capture.dense_evidence import compare_depth, read, record
 from gaussian_capture.dense_register import tables
 
 
@@ -57,6 +57,24 @@ def plane():
         seed_radius=0.0,
     )
     return scene, grid, views.valid
+
+
+def test_measured_subset_keeps_camera_ids_and_seed_indices():
+    scene, grid, valid = plane()
+    ids = np.array([0, 2, 5, 7])
+    scene["W"] = np.repeat(np.eye(4)[None], 8, axis=0)
+    scene["W"][ids] = grid.pose.numpy()
+    i, j = valid.nonzero(as_tuple=True)
+    scene["p"] = grid.points()[i, j].numpy()
+    stats = reliability(grid, with_energy=True)
+    args = (scene, valid, grid.pixel, grid.points(), grid.pose, i, j, *stats)
+    record(*args, source_ids=ids)
+    rows = read(scene)[scene["seed_ray"]]
+    np.testing.assert_array_equal(rows["source"], ids[i.numpy()])
+    np.testing.assert_allclose(rows["pixel"], grid.pixel[i, j].numpy())
+    for wrong in ([0, 1, 5, 7], ids[::-1], [0, 2, 2, 7], [0, 2, 5, 8]):
+        with pytest.raises(ValueError, match="ordered source"):
+            record(*args, source_ids=wrong)
 
 
 def test_dense_evidence_before_selection_and_seed_alignment():
@@ -149,8 +167,9 @@ def test_audit_reads_registered_rays_in_camera_order(tmp_path):
 
 
 def test_reconstruction_carries_only_measured_ray_identity(tmp_path):
-    from gaussian_capture import read_bundle, reconstruct_bundle
     from test_reconstruct import _stub_trainer
+
+    from gaussian_capture import read_bundle, reconstruct_bundle
 
     scene, _, _ = plane()
     frames = tmp_path / "frames.npy"

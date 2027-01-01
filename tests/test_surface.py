@@ -213,7 +213,18 @@ def test_photographs_give_the_shape(tmp_path):
     x = np.random.default_rng(1).normal(size=(3000, 3))
     x = x / np.linalg.norm(x / RADII, axis=1)[:, None]
     seeds = x + np.random.default_rng(2).normal(size=x.shape)
-    found = measure(images, W, K, seeds, voxel=3.0, device="cpu")
+    depths = []
+
+    def observe(ids, views, grid, sigma, error, count, energy):
+        np.testing.assert_array_equal(ids, np.arange(len(images)))
+        np.testing.assert_array_equal(grid.pose.numpy(), W)
+        assert views.stride == 3
+        assert sigma.shape == error.shape == count.shape == energy.shape == views.valid.shape
+        assert (energy >= 0).all() and (energy[count >= 3] > 0).any()
+        depths.append(len(ids))
+
+    found = measure(images, W, K, seeds, voxel=3.0, device="cpu", on_depth=observe)
+    assert depths == [len(images)]
     miss, seen = _miss(found.position), found.views > 0
     # Points that only the outlines give lie around the subject, within a cell.
     assert np.percentile(miss[~seen], 2) > -3.0

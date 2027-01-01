@@ -171,14 +171,14 @@ def _match(views, grid, source, target, *, coarse, tolerance, batch):
 
 
 @torch.no_grad()
-def solve_depth(views, grid, target, *, coarse, tolerance, block=8, batch=16):
+def solve_depth(views, grid, target, *, coarse, tolerance, block=8, batch=16, with_energy=False):
     """Depth of every source pixel with the cameras fixed. Updates `grid.inverse`.
 
     Returns its relative uncertainty, its reprojection error in pixels and the
     number of views that found it.
     """
     n = len(grid.pose)
-    inverse, sigma, error, count = [], [], [], []
+    inverse, sigma, error, count, energy = [], [], [], [], []
     for part in torch.arange(n, device=grid.pose.device).split(block):
         found, root = _match(
             views,
@@ -203,13 +203,17 @@ def solve_depth(views, grid, target, *, coarse, tolerance, block=8, batch=16):
         )
         refine_depth(small, scale=3.0, iterations=3)
         refine_depth(small, scale=1.0, iterations=4)
-        s, e, c = reliability(small)
+        stats = reliability(small, with_energy=with_energy)
+        s, e, c = stats[:3]
+        if with_energy:
+            energy.append(stats[3])
         for store, value in zip(
             (inverse, sigma, error, count), (small.inverse, s, e, c), strict=True
         ):
             store.append(value)
     grid.inverse = torch.cat(inverse)
-    return torch.cat(sigma), torch.cat(error), torch.cat(count)
+    result = torch.cat(sigma), torch.cat(error), torch.cat(count)
+    return (*result, torch.cat(energy)) if with_energy else result
 
 
 def _smooth(image, weight, sigma):
@@ -605,10 +609,13 @@ def measure(
     count=8,
     device="cuda",
     say=lambda *text: None,
+    on_depth=None,
 ) -> Surface:
     """Surface of a rigid subject from calibrated RGB frames and rough seed points.
 
     `ids` limits the measurement to some views, such as the training split.
+    Optional on_depth(ids, views, grid, sigma, error, count, energy) receives
+    the final measured grid before fusion. Treat these arrays as read only.
     """
     began = time.monotonic()
     W, K, points = (np.asarray(a, float) for a in (W, K, points))
@@ -651,13 +658,18 @@ def measure(
             None,
             None,
         )
-        sigma, error, found = solve_depth(
+        retain = on_depth is not None and step == stride
+        stats = solve_depth(
             views,
             grid,
             torch.as_tensor(target, device=device),
             coarse=coarse,
             tolerance=tolerance,
+            with_energy=retain,
         )
+        sigma, error, found = stats[:3]
+        if retain:
+            on_depth(ids, views, grid, *stats)
         good = views.valid & (found >= 3) & (error < 1.5) & sigma.isfinite()
         say(
             round(time.monotonic() - began, 1),

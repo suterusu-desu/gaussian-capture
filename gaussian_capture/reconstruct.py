@@ -428,7 +428,10 @@ def reconstruct_bundle(
 
         hold = SurfaceHold(Surface.load(surface), band=surface_band, device=device)
         if matte_arr is not None and matte_arr.ndim == 4 and matte_arr.shape[-1] == 3:
-            hold.witness(W, K, matte_arr, bg_rgb if bg_rgb is not None else (bg_value,) * 3)
+            hold.witness(
+                W, K, matte_arr, bg_rgb if bg_rgb is not None else (bg_value,) * 3,
+                ids=splits["train"],
+            )
         options["hold"] = hold
     if trainer is None:
         from .freespace import train_freespace_3dgs

@@ -125,6 +125,36 @@ def test_reconstruct_bundle_with_scene_and_saved_frames(tmp_path):
     assert b.manifest["metadata"]["max_radius_mm"] is None
 
 
+def test_surface_witness_excludes_reserved_photographs(tmp_path, monkeypatch):
+    from gaussian_capture.surface import Surface
+
+    class Spy:
+        def __init__(self, *args, **kwargs):
+            self.seen = []
+
+        def witness(self, *args, ids=None):
+            self.seen.extend(ids)
+
+    monkeypatch.setattr(Surface, "load", lambda path: None)
+    monkeypatch.setattr("gaussian_capture.surface_hold.SurfaceHold", Spy)
+    W, K, p, rgb = _make_scene()
+    np.savez(tmp_path / "scene.npz", W=W, K=K, p=p, rgb=rgb)
+    stack = np.zeros((len(W), 32, 32, 3), dtype=np.uint8)
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.extend(kwargs["hold"].seen)
+        return _stub_trainer(*args, **kwargs)
+
+    monkeypatch.setattr("gaussian_capture.freespace.train_freespace_3dgs", spy)
+    reconstruct_bundle(
+        {"subject": stack}, tmp_path / "out", scene_npz=tmp_path / "scene.npz",
+        mattes=stack, holdout=[2, 5], surface="stub",
+        device="cpu", export_ply=False,
+    )
+    assert seen == [0, 1, 3, 4]
+
+
 def test_cli_reconstruct_closed_flag_forwards_unbounded_radius(tmp_path, monkeypatch):
     n_views, size = 4, 16
     frames_npy = tmp_path / "frames.npy"

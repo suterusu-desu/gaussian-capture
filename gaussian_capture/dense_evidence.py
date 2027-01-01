@@ -35,11 +35,21 @@ def _digest(scene):
     return h.hexdigest()
 
 
-def record(scene, valid, pixels, xyz, W, i, j, sigma, error, count, energy):
+def record(scene, valid, pixels, xyz, W, i, j, sigma, error, count, energy, *, source_ids=None):
     """Keep all subject rays before reliability filtering and random subsampling."""
     v, k = valid.nonzero(as_tuple=True)
     rays = np.empty(len(v), dtype=RAY)
     rays["source"] = v.cpu().numpy()
+    if source_ids is not None:
+        ids = np.asarray(source_ids)
+        if (
+            ids.shape != (len(valid),) or ids.dtype.kind not in "iu"
+            or np.any(ids < 0) or np.any(ids >= len(scene["W"]))
+            or np.any(ids[1:] <= ids[:-1])
+            or not np.array_equal(W[:len(ids)].cpu().numpy(), scene["W"][ids])
+        ):
+            raise ValueError("Expected ordered source IDs matching the measured cameras")
+        rays["source"] = ids[rays["source"]]
     rays["pixel"] = pixels[v, k].cpu().numpy()
     depth = (xyz[v, k] * W[v, 2, :3]).sum(-1) + W[v, 2, 3]
     rays["depth"] = depth.cpu().numpy()
