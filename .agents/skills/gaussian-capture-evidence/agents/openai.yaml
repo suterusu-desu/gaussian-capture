@@ -1,0 +1,4 @@
+interface:
+  display_name: "Gaussian Capture Evidence"
+  short_description: "Preserve calibration and visibility through export"
+  default_prompt: "Use $gaussian-capture-evidence to trace measured rays and Gaussian contributions to a verified capture bundle."
